@@ -201,6 +201,9 @@ fn check_audio_devices() -> HealthCheck {
 
 fn check_transcription_model(config: &gravai_config::AppConfig) -> HealthCheck {
     let model_name = &config.transcription.model;
+    if gravai_config::is_cohere_stt(model_name) {
+        return check_cohere_model(model_name);
+    }
     let model_path = gravai_config::models_dir().join(format!("ggml-{model_name}.bin"));
 
     if model_path.exists() {
@@ -222,6 +225,34 @@ fn check_transcription_model(config: &gravai_config::AppConfig) -> HealthCheck {
                 model_path.display()
             ),
         }
+    }
+}
+
+fn check_cohere_model(model_name: &str) -> HealthCheck {
+    let label = gravai_config::speech_model_label(model_name);
+    let dir = gravai_config::cohere_stt_dir(model_name);
+    if !gravai_config::cohere_stt_ready(model_name) {
+        return HealthCheck {
+            name: "transcription_model".into(),
+            status: "warn".into(),
+            message: format!(
+                "{label} is not downloaded. Download it from Speech settings ({})",
+                dir.display()
+            ),
+        };
+    }
+    let size: u64 = gravai_config::COHERE_STT_FILES
+        .iter()
+        .map(|name| {
+            std::fs::metadata(dir.join(name))
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    HealthCheck {
+        name: "transcription_model".into(),
+        status: "ok".into(),
+        message: format!("{label} present ({:.0} MB)", size as f64 / 1_048_576.0),
     }
 }
 

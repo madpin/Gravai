@@ -743,6 +743,10 @@ pub fn run() {
                                     "gravai:transcript",
                                     serde_json::json!({ "session_id": session_id, "utterance_id": utterance_id, "source": source, "speaker": speaker, "text": text, "timestamp": timestamp }),
                                 ),
+                                GravaiEvent::TranscriptPreview { source, text } => (
+                                    "gravai:transcript-preview",
+                                    serde_json::json!({ "source": source, "text": text }),
+                                ),
                                 GravaiEvent::SessionStateChanged { state, session_id } => {
                                     let recording = state == "recording";
                                     is_recording.store(recording, Ordering::Relaxed);

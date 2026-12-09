@@ -41,6 +41,53 @@ pub fn models_dir() -> PathBuf {
     data_dir().join("models")
 }
 
+/// Cohere Transcribe 2 Nano, the smaller on-device ONNX model.
+pub const COHERE_STT_NANO: &str = "cohere-transcribe-2-onnx-nano";
+/// Cohere Transcribe 2, the full on-device ONNX model.
+pub const COHERE_STT: &str = "cohere-transcribe-2-onnx";
+
+/// Speech-model ids that use the Cohere Transcribe ONNX bundle.
+pub const COHERE_STT_IDS: &[&str] = &[COHERE_STT_NANO, COHERE_STT];
+
+/// Files that must sit together under `models/stt/{id}/` before the model can run.
+/// External `.onnx.data` weights stay beside the graph that references them.
+pub const COHERE_STT_FILES: &[&str] = &[
+    "encoder/model.onnx",
+    "encoder/model.onnx.data",
+    "cache_init/model.onnx",
+    "cache_init/model.onnx.data",
+    "decoder/model.onnx",
+    "decoder/model.onnx.data",
+    "frontend.f32",
+    "tokenizer.json",
+    "manifest.json",
+];
+
+/// True when `model` is one of the Cohere Transcribe ONNX bundles.
+pub fn is_cohere_stt(model: &str) -> bool {
+    COHERE_STT_IDS.contains(&model)
+}
+
+/// Directory for one Cohere Transcribe bundle: `~/.gravai/models/stt/{id}/`.
+pub fn cohere_stt_dir(model: &str) -> PathBuf {
+    models_dir().join("stt").join(model)
+}
+
+/// True when every file in the bundle is present.
+pub fn cohere_stt_ready(model: &str) -> bool {
+    let dir = cohere_stt_dir(model);
+    COHERE_STT_FILES.iter().all(|name| dir.join(name).is_file())
+}
+
+/// Short name for the speech model a recording will use.
+pub fn speech_model_label(model: &str) -> String {
+    match model {
+        COHERE_STT_NANO => "Cohere Transcribe 2 Nano".to_string(),
+        COHERE_STT => "Cohere Transcribe 2".to_string(),
+        other => format!("Whisper {other}"),
+    }
+}
+
 pub fn log_file_path() -> PathBuf {
     data_dir().join("gravai.log")
 }

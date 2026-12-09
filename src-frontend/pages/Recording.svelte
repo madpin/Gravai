@@ -3,6 +3,7 @@
   import { invoke, listen, fmtTimer, fmtDuration, copyToClipboard } from "../lib/tauri";
   import { get } from "svelte/store";
   import { sourceWarnings, isRecording, isPaused, currentSessionId, sessionStartTime, autoScrollEnabled, liveUtterances, lastSessionId as lastSessionIdStore, activityLogs, liveSummary, bookmarkCount, dismissedMeetingApps, addAlert, dismissAlertsByLevel, clearAlerts, navigate, finishedSessionId, pendingArchiveSessionId } from "../lib/store";
+  import { liveTextParts } from "../lib/transcript";
   import { config, loadConfig, setValue } from "../lib/config";
   import RunBar from "../components/RunBar.svelte";
   import TranscriptView from "../components/TranscriptView.svelte";
@@ -95,6 +96,19 @@
   let unlisteners: (() => void)[] = [];
   // Tracks the highest utterance id received so far; used for incremental poll.
   let lastUtteranceId = 0;
+  // Words from a Cohere sentence that is still being recognized.
+  let draftMap = $state<Record<string, string>>({});
+  let stableDraft = $state<Record<string, string>>({});
+  let drafts = $derived(Object.entries(draftMap).map(([source, text]) => {
+    const confirmed = stableDraft[source] ?? "";
+    const matches = confirmed.length > 0 && text.startsWith(confirmed);
+    return {
+      source,
+      confirmed: matches ? confirmed : "",
+      pending: matches ? text.slice(confirmed.length).trimStart() : text,
+    };
+  }));
+  function clearDrafts() { draftMap = {}; stableDraft = {}; }
 
   function log(msg: string) {
     const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -119,6 +133,7 @@
       clearAlerts();
       dismissAlertsByLevel("meeting");
       liveUtterances.set([]);
+      clearDrafts();
       liveSummary.set(null);
       bookmarkCount.set(0);
       lastUtteranceId = 0;
@@ -251,6 +266,7 @@
     // before the refetch landed — don't resurrect it.
     if (get(finishedSessionId) !== sid) return;
     liveUtterances.set(utts);
+    clearDrafts();
     if (utts.length > 0) lastUtteranceId = Math.max(0, ...utts.map((u: any) => u.id));
     finalizing = false;
     if (utts.length === 0) {
@@ -271,6 +287,7 @@
     finishedSessionId.set(null);
     sessionTitle = "";
     liveUtterances.set([]);
+    clearDrafts();
     liveSummary.set(null);
     bookmarkCount.set(0);
     sentimentData = null;
@@ -460,11 +477,41 @@
     });
     unlisteners.push(uv);
 
-    const ut = await listen("gravai:transcript", (_e: any) => {
+    const ut = await listen("gravai:transcript", (e: any) => {
       // Don't add directly — trigger an immediate poll so the DB is the single
       // source of truth and we never get dual-write duplicates.
-      if (get(currentSessionId)) pollTranscript();
+      const source = e.payload?.source as string | undefined;
+      if (get(currentSessionId) || get(finishedSessionId)) {
+        pollTranscript()?.finally(() => {
+          if (!source || !(source in draftMap)) return;
+          const next = { ...draftMap };
+          const stable = { ...stableDraft };
+          delete next[source];
+          delete stable[source];
+          draftMap = next;
+          stableDraft = stable;
+        });
+      }
     });
+    const ud = await listen("gravai:transcript-preview", (e: any) => {
+      const source = e.payload?.source as string | undefined;
+      if (!source || !get(isRecording)) return;
+      const text = String(e.payload?.text ?? "").trim();
+      if (!text) {
+        if (!(source in draftMap)) return;
+        const next = { ...draftMap };
+        const stable = { ...stableDraft };
+        delete next[source];
+        delete stable[source];
+        draftMap = next;
+        stableDraft = stable;
+        return;
+      }
+      const parts = liveTextParts(draftMap[source] ?? "", text);
+      draftMap = { ...draftMap, [source]: text };
+      stableDraft = { ...stableDraft, [source]: parts.confirmed };
+    });
+    unlisteners.push(ud);
     unlisteners.push(ut);
 
     const ue = await listen("gravai:error", (e: any) => {
@@ -899,7 +946,7 @@
       </button>
     </div>
     <div class="transcript-panel-body">
-      <TranscriptView utterances={$liveUtterances} autoScroll={$autoScrollEnabled} {showEmotions} sessionId={$currentSessionId ?? $lastSessionIdStore} sessionStartedAt={$sessionStartTime ? new Date($sessionStartTime).toISOString() : ""} />
+      <TranscriptView utterances={$liveUtterances} {drafts} autoScroll={$autoScrollEnabled} {showEmotions} sessionId={$currentSessionId ?? $lastSessionIdStore} sessionStartedAt={$sessionStartTime ? new Date($sessionStartTime).toISOString() : ""} />
     </div>
   </div>
 </div>

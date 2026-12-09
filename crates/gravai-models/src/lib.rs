@@ -17,8 +17,23 @@ pub async fn ensure_models(config: &gravai_config::AppConfig) {
     let dir = models_dir();
     let _ = std::fs::create_dir_all(&dir);
 
-    // Download Whisper model
+    // Download the selected speech model. Cohere bundles are multi-file and
+    // large, so the Speech settings screen downloads them with progress.
     let model_name = &config.transcription.model;
+    if gravai_config::is_cohere_stt(model_name) {
+        if gravai_config::cohere_stt_ready(model_name) {
+            info!("{model_name} already downloaded");
+        } else {
+            info!(
+                "{model_name} is not downloaded. Download it from Speech settings before recording."
+            );
+        }
+        if config.vad.engine == "silero" {
+            download_if_missing(&dir.join(SILERO_VAD_FILE), SILERO_VAD_URL, "Silero VAD").await;
+        }
+        return;
+    }
+
     let whisper_file = dir.join(format!("ggml-{model_name}.bin"));
     let whisper_url =
         format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{model_name}.bin");

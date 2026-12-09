@@ -342,6 +342,14 @@ body {
   border-left: 3px solid var(--accent);
   padding-left: 13px;
 }
+.transcript-line.draft .confirmed { color: var(--text-primary); }
+.transcript-line.draft .pending { color: #8d8d9c; }
+.transcript-line.draft .caret {
+  display: inline-block; width: 7px; margin-left: 2px;
+  border-bottom: 2px solid var(--text-tertiary); transform: translateY(-1px);
+  animation: draft-caret 1s steps(1) infinite;
+}
+@keyframes draft-caret { 50% { opacity: 0; } }
 .transcript-bookmark-marker {
   padding: 3px 16px; display: flex; align-items: center; gap: 6px;
   font-size: 11px; color: var(--accent); font-weight: 600;

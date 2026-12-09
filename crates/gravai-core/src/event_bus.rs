@@ -28,6 +28,9 @@ pub enum GravaiEvent {
         timestamp: String,
     },
 
+    /// Words from a sentence that is still being recognized. Empty text clears it.
+    TranscriptPreview { source: String, text: String },
+
     /// Audio volume level update for a source
     VolumeLevel { source: String, db: f64 },
 

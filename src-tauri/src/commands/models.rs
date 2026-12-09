@@ -46,6 +46,8 @@ fn model_hints(id: &str) -> Option<(f64, &'static str)> {
         "medium" => (2.1, "Keeps up on Apple Silicon"),
         "large-v3-turbo" => (2.3, "Keeps up on M1 Pro and newer"),
         "large-v3" => (3.9, "Most accurate, may fall behind on long calls"),
+        "cohere-transcribe-2-onnx-nano" => (1.5, "Fast, 14 languages"),
+        "cohere-transcribe-2-onnx" => (5.0, "Most accurate, 14 languages"),
         "qwen3-0.6b" => (0.8, "Very fast, basic summaries"),
         "qwen3-1.7b" => (1.6, "Fast"),
         "qwen3-4b" => (3.2, "Balanced, recommended"),
@@ -102,8 +104,115 @@ struct AiModelInfo {
     note: Option<&'static str>,
 }
 
+macro_rules! cohere_bundle {
+    ($repo:literal) => {
+        &[
+            (
+                "encoder/model.onnx",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/encoder/model.onnx"
+                ),
+                None,
+            ),
+            (
+                "encoder/model.onnx.data",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/encoder/model.onnx.data"
+                ),
+                None,
+            ),
+            (
+                "cache_init/model.onnx",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/cache_init/model.onnx"
+                ),
+                None,
+            ),
+            (
+                "cache_init/model.onnx.data",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/cache_init/model.onnx.data"
+                ),
+                None,
+            ),
+            (
+                "decoder/model.onnx",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/decoder/model.onnx"
+                ),
+                None,
+            ),
+            (
+                "decoder/model.onnx.data",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/decoder/model.onnx.data"
+                ),
+                None,
+            ),
+            (
+                "frontend.f32",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/frontend.f32"
+                ),
+                None,
+            ),
+            (
+                "tokenizer.json",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/tokenizer.json"
+                ),
+                None,
+            ),
+            (
+                "manifest.json",
+                concat!(
+                    "https://huggingface.co/",
+                    $repo,
+                    "/resolve/main/manifest.json"
+                ),
+                None,
+            ),
+        ]
+    };
+}
+
+const COHERE_NANO_FILES: &[(&str, &str, Option<&str>)] =
+    cohere_bundle!("melser/cohere-transcribe-2.0-nano-onnx");
+const COHERE_FULL_FILES: &[(&str, &str, Option<&str>)] =
+    cohere_bundle!("melser/cohere-transcribe-2.0-onnx");
+
 fn ai_model_info(model_id: &str) -> Option<AiModelInfo> {
     match model_id {
+        gravai_config::COHERE_STT_NANO => Some(AiModelInfo {
+            subdir: "stt/cohere-transcribe-2-onnx-nano",
+            files: COHERE_NANO_FILES,
+            description: "Cohere Transcribe 2 Nano — fast 14-language speech recognition (482 MB)",
+            approx_size: 481_586_277,
+            note: Some("Transcribes speech as spoken, including fillers."),
+        }),
+        gravai_config::COHERE_STT => Some(AiModelInfo {
+            subdir: "stt/cohere-transcribe-2-onnx",
+            files: COHERE_FULL_FILES,
+            description: "Cohere Transcribe 2 — highest-accuracy 14-language speech recognition (3.5 GB)",
+            approx_size: 3_464_988_864,
+            note: Some("Transcribes speech as spoken. Heavier than Nano."),
+        }),
         // ── Semantic search / embedding models ────────────────────────────────
         "all-minilm" => Some(AiModelInfo {
             subdir: "embeddings/all-minilm",
@@ -356,6 +465,10 @@ async fn download_one_file(
     file_path: &std::path::Path,
     urls: &[&str],
 ) -> Result<u64, String> {
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Create dir: {e}"))?;
+    }
+
     let client = reqwest::Client::new();
     let temp_path = file_path.with_extension("tmp");
     let mut last_err = String::new();
@@ -587,7 +700,7 @@ pub(crate) fn missing_models(snapshot: &gravai_config::setups::Snapshot) -> Vec<
 #[tauri::command]
 pub async fn get_models_status() -> Result<serde_json::Value, String> {
     let models_dir = gravai_config::models_dir();
-    let whisper_models: Vec<serde_json::Value> = WHISPER_MODELS
+    let mut whisper_models: Vec<serde_json::Value> = WHISPER_MODELS
         .iter()
         .map(|(id, desc, approx_size)| {
             let path = models_dir.join(format!("ggml-{id}.bin"));
@@ -615,6 +728,11 @@ pub async fn get_models_status() -> Result<serde_json::Value, String> {
             }))
         })
         .collect();
+    whisper_models.extend(
+        catalog_models_status(&models_dir, gravai_config::COHERE_STT_IDS)
+            .into_iter()
+            .map(with_hints),
+    );
 
     let silero_path = models_dir.join(gravai_models::SILERO_VAD_FILE);
     let silero_size = std::fs::metadata(&silero_path)
@@ -931,4 +1049,24 @@ pub async fn delete_llm_model(model_id: String) -> Result<String, String> {
     }
 
     Err(format!("LLM model not found: {model_id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ai_model_info;
+
+    #[test]
+    fn cohere_downloads_include_every_bundle_file() {
+        for id in gravai_config::COHERE_STT_IDS {
+            let info = ai_model_info(id).unwrap_or_else(|| panic!("{id} is not in the catalog"));
+            let names: Vec<&str> = info.files.iter().map(|(name, _, _)| *name).collect();
+            for required in gravai_config::COHERE_STT_FILES {
+                assert!(
+                    names.contains(required),
+                    "{id} download list is missing {required}"
+                );
+            }
+            assert!(info.subdir.ends_with(id));
+        }
+    }
 }

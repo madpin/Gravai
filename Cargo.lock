@@ -3005,8 +3005,12 @@ version = "1.2.0"
 dependencies = [
  "gravai-config",
  "gravai-core",
+ "ort",
+ "rustfft",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
+ "tokenizers 0.21.4",
  "tracing",
  "whisper-rs",
 ]

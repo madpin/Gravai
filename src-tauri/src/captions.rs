@@ -100,7 +100,11 @@ fn publish(app: &tauri::AppHandle) {
         serde_json::json!({"config": s.config, "buffer": s.buffer}),
     );
     if let Some(tray) = app.tray_by_id("gravai-tray") {
-        let latest = s.buffer.lines.last().map(String::as_str).unwrap_or("");
+        let latest = if s.buffer.draft.is_empty() {
+            s.buffer.lines.last().map(String::as_str).unwrap_or("")
+        } else {
+            s.buffer.draft.as_str()
+        };
         let menu = s.config.enabled && s.config.mode != CaptionMode::Overlay;
         let title = if menu {
             latest
@@ -131,6 +135,9 @@ pub fn event(app: &tauri::AppHandle, event: &gravai_core::GravaiEvent) {
             gravai_core::GravaiEvent::TranscriptUpdated {
                 session_id, text, ..
             } if s.config.enabled => s.buffer.push(session_id, text),
+            gravai_core::GravaiEvent::TranscriptPreview { text, .. } if s.config.enabled => {
+                s.buffer.set_draft(text)
+            }
             _ => return,
         }
     }

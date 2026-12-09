@@ -8,7 +8,7 @@
   let c = $derived($config?.live_captions);
 </script>
 {#if c}
-  <Group title="Live captions" note="Finalized speech on this Mac. Off by default. The overlay uses the current display and Space; menu bar text is visible to anyone looking at your screen.">
+  <Group title="Live captions" note="Speech on this Mac, including words still being recognized with Cohere. Off by default. The overlay uses the current display and Space; menu bar text is visible to anyone looking at your screen.">
     <Row label="Enable live captions"><Toggle label="Enable live captions" checked={c.enabled} onchange={v => setValue("live_captions.enabled", v)} /></Row>
     {#if c.enabled}
       <Row label="Show in"><select aria-label="Caption mode" value={c.mode} onchange={e => setValue("live_captions.mode", e.currentTarget.value)}><option value="overlay">Overlay</option><option value="menu_bar">Menu bar</option><option value="both">Both</option></select></Row>

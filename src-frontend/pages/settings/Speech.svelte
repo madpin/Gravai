@@ -61,7 +61,7 @@
         {#each LANGUAGES as [v, label]}<option value={v}>{label}</option>{/each}
       </select>
     </Row>
-    <Row label="Whisper model" hint="Larger models hear better and need more memory. Everything runs on this Mac." next stacked>
+    <Row label="Speech model" hint="Whisper and Cohere Transcribe run on this Mac. Larger models hear better and use more memory." next stacked>
       {#if $models}
         <ModelPicker entries={$models.whisper_models} active={c.transcription.model} onuse={(id) => setValue("transcription.model", id)} />
       {/if}
@@ -116,7 +116,7 @@
           <NumberInput value={c.vad.webrtc.aggressiveness} min={0} max={3} onsave={(v) => setValue("vad.webrtc.aggressiveness", v)} />
         </Row>
       {/if}
-      <Row label="End a sentence after" hint="Silence needed before a sentence is sent to Whisper." next>
+      <Row label="End a sentence after" hint="Silence needed before a sentence is saved." next>
         <NumberInput value={c.vad.pause_seconds} min={0.1} max={5} step={0.1} unit="s" onsave={(v) => setValue("vad.pause_seconds", v)} />
       </Row>
       <Row label="Shortest sentence" next>

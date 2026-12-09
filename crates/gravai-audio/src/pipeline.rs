@@ -29,6 +29,16 @@ pub struct Utterance {
 /// Callback invoked when a new utterance is finalized.
 pub type OnUtterance = Arc<dyn Fn(Utterance) + Send + Sync>;
 
+/// Live text for the sentence still being recognized. Empty text clears it.
+pub type OnPreview = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Start a Cohere preview once this much speech has arrived.
+const PREVIEW_MIN_SAMPLES: usize = 6_400;
+/// Wait for this much new audio before transcribing the buffer again.
+const PREVIEW_STEP_SAMPLES: usize = 8_000;
+/// A finished preview can stand in for the final pass when the buffer barely grew.
+const PREVIEW_REUSE_SLACK: usize = 4_800;
+
 /// Configuration for the pipeline.
 pub struct PipelineConfig {
     pub pause_seconds: f32,
@@ -77,6 +87,8 @@ pub struct PipelineInput {
     pub embedder: Option<Arc<dyn gravai_intelligence::SpeakerEmbedder>>,
     pub config: PipelineConfig,
     pub on_utterance: OnUtterance,
+    /// Shows words before the sentence is committed. Unused for Whisper.
+    pub on_preview: Option<OnPreview>,
     pub active: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -97,8 +109,15 @@ pub async fn run_pipeline(input: PipelineInput) {
         embedder,
         config: pipeline_config,
         on_utterance,
+        on_preview,
         active,
     } = input;
+
+    let live_text = transcriber
+        .as_ref()
+        .is_some_and(|engine| engine.streams_live_text());
+    let mut preview: Option<RunningPreview> = None;
+    let mut last_preview_samples: usize = 0;
 
     let sr = pipeline_config.sample_rate;
     let pause_samples = (sr as f32 * pipeline_config.pause_seconds) as usize;
@@ -144,56 +163,59 @@ pub async fn run_pipeline(input: PipelineInput) {
 
             // Force-split long utterances
             if speech_buffer.len() >= max_samples {
-                let results = finalize(
-                    &speech_buffer,
+                commit_speech(
+                    &mut speech_buffer,
+                    &mut preview,
                     &source,
                     &transcriber,
                     &echo_suppressor,
                     echo_enabled,
-                    &last_text,
+                    &mut last_text,
                     &diarizer,
                     &embedder,
                     speaker_bank.as_mut(),
-                )
-                .await;
-                emit_lines(
-                    results,
-                    &mut last_text,
                     speech_start_sample,
                     speech_end_sample,
                     sr,
-                    &source,
                     &on_utterance,
-                );
-                speech_buffer.clear();
+                    &on_preview,
+                    min_samples,
+                    &mut last_preview_samples,
+                )
+                .await;
+            } else if live_text {
+                maybe_start_preview(
+                    &mut preview,
+                    &mut last_preview_samples,
+                    &speech_buffer,
+                    &transcriber,
+                    &on_preview,
+                )
+                .await;
             }
         } else {
             silence_count += chunk.len();
             if !speech_buffer.is_empty() && silence_count >= pause_samples {
-                if speech_buffer.len() >= min_samples {
-                    let results = finalize(
-                        &speech_buffer,
-                        &source,
-                        &transcriber,
-                        &echo_suppressor,
-                        echo_enabled,
-                        &last_text,
-                        &diarizer,
-                        &embedder,
-                        speaker_bank.as_mut(),
-                    )
-                    .await;
-                    emit_lines(
-                        results,
-                        &mut last_text,
-                        speech_start_sample,
-                        speech_end_sample,
-                        sr,
-                        &source,
-                        &on_utterance,
-                    );
-                }
-                speech_buffer.clear();
+                commit_speech(
+                    &mut speech_buffer,
+                    &mut preview,
+                    &source,
+                    &transcriber,
+                    &echo_suppressor,
+                    echo_enabled,
+                    &mut last_text,
+                    &diarizer,
+                    &embedder,
+                    speaker_bank.as_mut(),
+                    speech_start_sample,
+                    speech_end_sample,
+                    sr,
+                    &on_utterance,
+                    &on_preview,
+                    min_samples,
+                    &mut last_preview_samples,
+                )
+                .await;
                 silence_count = 0;
             }
         }
@@ -202,28 +224,27 @@ pub async fn run_pipeline(input: PipelineInput) {
     }
 
     // Flush remaining speech
-    if !speech_buffer.is_empty() && speech_buffer.len() >= min_samples {
-        let results = finalize(
-            &speech_buffer,
+    if !speech_buffer.is_empty() {
+        commit_speech(
+            &mut speech_buffer,
+            &mut preview,
             &source,
             &transcriber,
             &echo_suppressor,
             echo_enabled,
-            &last_text,
+            &mut last_text,
             &diarizer,
             &embedder,
             speaker_bank.as_mut(),
-        )
-        .await;
-        emit_lines(
-            results,
-            &mut last_text,
             speech_start_sample,
             speech_end_sample,
             sr,
-            &source,
             &on_utterance,
-        );
+            &on_preview,
+            min_samples,
+            &mut last_preview_samples,
+        )
+        .await;
     }
 
     debug!("Transcription pipeline for {source} ended");
@@ -300,6 +321,163 @@ fn utterance_window_ms(
     )
 }
 
+struct RunningPreview {
+    task: tokio::task::JoinHandle<Result<String, ()>>,
+    samples: usize,
+}
+
+fn spawn_preview(
+    engine: Arc<dyn gravai_transcription::TranscriptionProvider>,
+    audio: Vec<f32>,
+    on_preview: OnPreview,
+) -> RunningPreview {
+    let samples = audio.len();
+    let task = tokio::task::spawn_blocking(move || {
+        let mut shown = String::new();
+        let result = engine.transcribe_live(&audio, &mut |text| {
+            if text != shown {
+                shown = text.to_string();
+                on_preview(text);
+            }
+        });
+        match result {
+            Ok(segments) => {
+                let text = segments
+                    .iter()
+                    .map(|segment| segment.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let text = text.trim().to_string();
+                if !text.is_empty() && text != shown {
+                    on_preview(&text);
+                }
+                Ok(text)
+            }
+            Err(error) => {
+                debug!("Live transcription failed: {error}");
+                Err(())
+            }
+        }
+    });
+    RunningPreview { task, samples }
+}
+
+async fn maybe_start_preview(
+    preview: &mut Option<RunningPreview>,
+    last_preview_samples: &mut usize,
+    speech: &[f32],
+    transcriber: &Option<Arc<dyn gravai_transcription::TranscriptionProvider>>,
+    on_preview: &Option<OnPreview>,
+) {
+    if let Some(job) = preview.as_mut() {
+        if job.task.is_finished() {
+            let job = preview.take().expect("preview just checked");
+            let _ = job.task.await;
+            *last_preview_samples = job.samples;
+        }
+    }
+    let Some(on_preview) = on_preview.clone() else {
+        return;
+    };
+    let Some(engine) = transcriber.clone() else {
+        return;
+    };
+    if preview.is_some() || speech.len() < PREVIEW_MIN_SAMPLES {
+        return;
+    }
+    if *last_preview_samples != 0
+        && speech.len() < last_preview_samples.saturating_add(PREVIEW_STEP_SAMPLES)
+    {
+        return;
+    }
+    *preview = Some(spawn_preview(engine, speech.to_vec(), on_preview));
+}
+
+fn preview_matches(buffer_len: usize, covered: usize) -> bool {
+    buffer_len.saturating_sub(covered) < PREVIEW_REUSE_SLACK
+}
+
+async fn reusable_preview(
+    preview: &mut Option<RunningPreview>,
+    buffer_len: usize,
+) -> Option<String> {
+    let job = preview.take()?;
+    let samples = job.samples;
+    let text = match job.task.await {
+        Ok(Ok(text)) => text,
+        _ => return None,
+    };
+    if text.is_empty() || !preview_matches(buffer_len, samples) {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_speech(
+    speech_buffer: &mut Vec<f32>,
+    preview: &mut Option<RunningPreview>,
+    source: &str,
+    transcriber: &Option<Arc<dyn gravai_transcription::TranscriptionProvider>>,
+    echo_suppressor: &Arc<tokio::sync::Mutex<EchoSuppressor>>,
+    echo_enabled: bool,
+    last_text: &mut Option<String>,
+    diarizer: &Option<Arc<dyn gravai_intelligence::DiarizationProvider>>,
+    embedder: &Option<Arc<dyn gravai_intelligence::SpeakerEmbedder>>,
+    speaker_bank: Option<&mut gravai_intelligence::SpeakerBank>,
+    speech_start_sample: usize,
+    speech_end_sample: usize,
+    sample_rate: u32,
+    on_utterance: &OnUtterance,
+    on_preview: &Option<OnPreview>,
+    min_samples: usize,
+    last_preview_samples: &mut usize,
+) {
+    if speech_buffer.len() < min_samples {
+        if let Some(job) = preview.take() {
+            let _ = job.task.await;
+        }
+        speech_buffer.clear();
+        *last_preview_samples = 0;
+        if let Some(preview) = on_preview {
+            preview("");
+        }
+        return;
+    }
+    let reused = reusable_preview(preview, speech_buffer.len()).await;
+    let results = finalize(
+        speech_buffer,
+        source,
+        transcriber,
+        echo_suppressor,
+        echo_enabled,
+        last_text,
+        diarizer,
+        embedder,
+        speaker_bank,
+        on_preview,
+        reused,
+    )
+    .await;
+    if results.is_empty() {
+        if let Some(preview) = on_preview {
+            preview("");
+        }
+    }
+    emit_lines(
+        results,
+        last_text,
+        speech_start_sample,
+        speech_end_sample,
+        sample_rate,
+        source,
+        on_utterance,
+    );
+    speech_buffer.clear();
+    *last_preview_samples = 0;
+}
+
 /// Transcribe accumulated audio, label who is speaking, and apply filters.
 #[allow(clippy::too_many_arguments)]
 async fn finalize(
@@ -312,17 +490,54 @@ async fn finalize(
     diarizer: &Option<Arc<dyn gravai_intelligence::DiarizationProvider>>,
     embedder: &Option<Arc<dyn gravai_intelligence::SpeakerEmbedder>>,
     speaker_bank: Option<&mut gravai_intelligence::SpeakerBank>,
+    on_preview: &Option<OnPreview>,
+    reused_text: Option<String>,
 ) -> Vec<FinalizeResult> {
     let Some(engine) = transcriber.as_ref() else {
         return Vec::new();
     };
-    let engine = Arc::clone(engine);
 
-    let audio_owned = audio.to_vec();
-    let Ok(Ok(segments)) =
-        tokio::task::spawn_blocking(move || engine.transcribe(&audio_owned)).await
-    else {
-        return Vec::new();
+    let segments = if let Some(text) = reused_text.filter(|text| !text.is_empty()) {
+        let end_ms = ((audio.len() as u64) * 1000) / 16_000;
+        vec![gravai_transcription::TranscriptionSegment {
+            start_ms: 0,
+            end_ms: end_ms.max(1),
+            text,
+            confidence: 0.0,
+            language: None,
+        }]
+    } else {
+        let engine = Arc::clone(engine);
+        let audio_owned = audio.to_vec();
+        let on_preview = on_preview.clone();
+        let live = engine.streams_live_text();
+        match tokio::task::spawn_blocking(move || {
+            if live {
+                let mut shown = String::new();
+                engine.transcribe_live(&audio_owned, &mut |text| {
+                    if text != shown {
+                        shown = text.to_string();
+                        if let Some(preview) = &on_preview {
+                            preview(text);
+                        }
+                    }
+                })
+            } else {
+                engine.transcribe(&audio_owned)
+            }
+        })
+        .await
+        {
+            Ok(Ok(segments)) => segments,
+            Ok(Err(error)) => {
+                debug!("Transcription failed: {error}");
+                return Vec::new();
+            }
+            Err(error) => {
+                debug!("Transcription task failed: {error}");
+                return Vec::new();
+            }
+        }
     };
     if segments.is_empty() {
         return Vec::new();
@@ -686,6 +901,12 @@ mod tests {
         assert_eq!(lines[1].text, "good morning");
         assert_eq!(lines[1].speaker.as_deref(), Some("Remote 2"));
         assert!(lines[0].embedding.is_some());
+    }
+
+    #[test]
+    fn a_fresh_preview_can_stand_in_for_the_final_pass() {
+        assert!(preview_matches(16_000, 14_000));
+        assert!(!preview_matches(16_000, 8_000));
     }
 
     #[test]

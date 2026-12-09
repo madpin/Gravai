@@ -1,5 +1,6 @@
 //! Transcription provider abstraction and implementations.
 
+pub mod cohere;
 pub mod http_stub;
 pub mod whisper;
 
@@ -23,6 +24,20 @@ pub trait TranscriptionProvider: Send + Sync {
         audio_16khz_mono: &[f32],
     ) -> Result<Vec<TranscriptionSegment>, gravai_core::GravaiError>;
 
+    /// True when this engine can show text before the sentence is finished.
+    fn streams_live_text(&self) -> bool {
+        false
+    }
+
+    /// Like `transcribe`, and may call `on_partial` with the text so far.
+    fn transcribe_live(
+        &self,
+        audio_16khz_mono: &[f32],
+        _on_partial: &mut dyn FnMut(&str),
+    ) -> Result<Vec<TranscriptionSegment>, gravai_core::GravaiError> {
+        self.transcribe(audio_16khz_mono)
+    }
+
     /// Provider name for logging/config.
     fn name(&self) -> &str;
 }
@@ -31,6 +46,9 @@ pub trait TranscriptionProvider: Send + Sync {
 pub fn create_provider(
     config: &gravai_config::TranscriptionConfig,
 ) -> Result<Box<dyn TranscriptionProvider>, gravai_core::GravaiError> {
+    if gravai_config::is_cohere_stt(&config.model) {
+        return Ok(Box::new(cohere::CohereEngine::new(config)?));
+    }
     match config.engine.as_str() {
         "http" => {
             let http_config = http_stub::HttpTranscriptionConfig::default();

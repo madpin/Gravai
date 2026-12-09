@@ -63,6 +63,8 @@ export function modelName(id: string): string {
   const names: Record<string, string> = {
     "tiny": "Tiny", "base": "Base", "small": "Small", "medium": "Medium",
     "large-v3-turbo": "Large v3 Turbo", "large-v3": "Large v3",
+    "cohere-transcribe-2-onnx-nano": "Cohere Transcribe 2 Nano",
+    "cohere-transcribe-2-onnx": "Cohere Transcribe 2",
     "qwen3-0.6b": "Qwen3 0.6B", "qwen3-1.7b": "Qwen3 1.7B", "qwen3-4b": "Qwen3 4B", "qwen3-8b": "Qwen3 8B",
     "llama-3.2-3b": "Llama 3.2 3B", "phi3-mini-q4": "Phi-3 Mini", "mistral-7b-q4": "Mistral 7B",
     "all-minilm": "MiniLM", "gemma-embed": "Nomic Embed", "bge-m3": "BGE-M3", "bag-of-words": "Built-in keywords",

@@ -43,8 +43,16 @@ export const LANGUAGES: Array<[string, string]> = [
   ["auto", "Detect automatically"],
   ["en", "English"], ["pt", "Portuguese"], ["es", "Spanish"], ["fr", "French"],
   ["de", "German"], ["it", "Italian"], ["nl", "Dutch"], ["pl", "Polish"],
-  ["ja", "Japanese"], ["zh", "Chinese"],
+  ["ja", "Japanese"], ["zh", "Chinese"], ["ar", "Arabic"], ["el", "Greek"],
+  ["ko", "Korean"], ["vi", "Vietnamese"],
 ];
+
+/** Mirrors `speech_model_label` in the Rust config crate. */
+export function speechModelLabel(model: string | undefined): string {
+  if (model === "cohere-transcribe-2-onnx-nano") return "Cohere Transcribe 2 Nano";
+  if (model === "cohere-transcribe-2-onnx") return "Cohere Transcribe 2";
+  return `Whisper ${model || "medium"}`;
+}
 
 export function languageName(code: string): string {
   if (code === "auto") return "Auto language";
@@ -57,7 +65,7 @@ export function runSummary(cfg: any): string {
   const t = cfg.transcription ?? {};
   const llm = cfg.llm ?? {};
   const parts = [
-    `Whisper ${t.model ?? "medium"}`,
+    speechModelLabel(t.model),
     languageName(t.language ?? "en"),
     llm.provider === "api" ? `${llm.model || "API model"} (API)` : llm.local_model || "qwen3-4b",
   ];

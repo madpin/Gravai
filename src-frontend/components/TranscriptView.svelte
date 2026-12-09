@@ -4,7 +4,7 @@
   import { getUtteranceOffsetMs } from "../lib/transcript";
   import Icon from "./Icon.svelte";
 
-  let { utterances = [], autoScroll = true, reviewMode = false, followPlayhead = false, showEmotions = true, sessionId = null, bookmarks = [], sessionStartedAt = "", currentTimeMs = -1, onUtteranceClick, onBookmarkClick }: { utterances: any[]; autoScroll?: boolean; reviewMode?: boolean; followPlayhead?: boolean; showEmotions?: boolean; sessionId?: string | null; bookmarks?: any[]; sessionStartedAt?: string; currentTimeMs?: number; onUtteranceClick?: (startMs: number) => void; onBookmarkClick?: (offsetMs: number) => void } = $props();
+  let { utterances = [], drafts = [], autoScroll = true, reviewMode = false, followPlayhead = false, showEmotions = true, sessionId = null, bookmarks = [], sessionStartedAt = "", currentTimeMs = -1, onUtteranceClick, onBookmarkClick }: { utterances: any[]; drafts?: { source: string; confirmed: string; pending: string }[]; autoScroll?: boolean; reviewMode?: boolean; followPlayhead?: boolean; showEmotions?: boolean; sessionId?: string | null; bookmarks?: any[]; sessionStartedAt?: string; currentTimeMs?: number; onUtteranceClick?: (startMs: number) => void; onBookmarkClick?: (offsetMs: number) => void } = $props();
 
   // Base time = session start (for aligning bookmark offsets with utterance timestamps)
   let baseTimeMs = $derived(
@@ -119,8 +119,13 @@
   }
 
   let el: HTMLElement;
+  function draftSpeaker(source: string): string {
+    return source === "microphone" || source === "mic" ? "You" : "Remote";
+  }
+
   $effect(() => {
-    void utterances.length; // Explicitly track length so effect re-runs when items are added
+    void utterances.length;
+    void drafts.map((draft) => `${draft.confirmed} ${draft.pending}`).join("\n");
     if (autoScroll && el) {
       tick().then(() => { el.scrollTop = el.scrollHeight; });
     }
@@ -239,7 +244,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="transcript-panel" bind:this={el} onscroll={currentTimeMs >= 0 ? handleScroll : undefined}>
-  {#if utterances.length === 0}
+  {#if utterances.length === 0 && drafts.length === 0}
     <div class="empty-state">No transcript yet.</div>
   {:else}
     {#if hiddenCount > 0}
@@ -327,6 +332,15 @@
     {/each}
     {#each bookmarkSlots.trailing as bm (bm.id)}
       {@render bookmarkMarker(bm)}
+    {/each}
+    {#each drafts as draft (draft.source)}
+      <div class="transcript-line draft">
+        <span class="transcript-meta">
+          <Icon name={sourceIconName(draft.source)} size={12}/>
+          <span class="speaker-tag" style="color: {getSpeakerColor(draftSpeaker(draft.source))}">{draftSpeaker(draft.source)}</span>
+        </span>
+        <span class="transcript-text"><span class="confirmed">{draft.confirmed}</span><span class="pending">{draft.confirmed && draft.pending ? " " : ""}{draft.pending}</span><span class="caret" aria-hidden="true"></span></span>
+      </div>
     {/each}
   {/if}
 </div>

@@ -869,6 +869,17 @@ async fn start_capture(
     });
 
     emit_progress("Starting transcription pipelines...");
+    let preview_bus = state.event_bus.clone();
+    let preview_for = move |source: &str| -> pipeline::OnPreview {
+        let bus = preview_bus.clone();
+        let source = source.to_string();
+        Arc::new(move |text: &str| {
+            bus.publish(GravaiEvent::TranscriptPreview {
+                source: source.clone(),
+                text: text.to_string(),
+            });
+        })
+    };
     // Spawn transcription pipelines for each LQ source
     if let Some(rx) = mic_lq {
         let vad = gravai_audio::vad::create_vad(&config.vad).map_err(|e| format!("VAD: {e}"))?;
@@ -883,6 +894,7 @@ async fn start_capture(
             embedder: None,
             config: pipeline::PipelineConfig::from_app_config(&config),
             on_utterance: on_utterance.clone(),
+            on_preview: Some(preview_for("microphone")),
             active: pipeline_active.clone(),
         };
         let handle = tokio::spawn(async move { pipeline::run_pipeline(input).await });
@@ -902,6 +914,7 @@ async fn start_capture(
             embedder: embedder.clone(),
             config: pipeline::PipelineConfig::from_app_config(&config),
             on_utterance: on_utterance.clone(),
+            on_preview: Some(preview_for("system_audio")),
             active: pipeline_active.clone(),
         };
         let handle = tokio::spawn(async move { pipeline::run_pipeline(input).await });

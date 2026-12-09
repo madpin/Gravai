@@ -100,7 +100,7 @@
   const CHECK_NAMES: Record<string, string> = {
     platform: "Platform", storage: "Storage", microphone_permission: "Microphone access",
     screen_recording_permission: "System audio access", audio_devices: "Audio inputs",
-    transcription_model: "Whisper model", diarization_model: "Speaker labels", vad_model: "Voice detection",
+    transcription_model: "Speech model", diarization_model: "Speaker labels", vad_model: "Voice detection",
   };
 
   // ── Config file ──────────────────────────────────────────────────────

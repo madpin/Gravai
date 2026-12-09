@@ -109,7 +109,7 @@ impl Snapshot {
     /// `Whisper medium · English · qwen3-4b · Speakers`.
     pub fn summary(&self) -> String {
         let mut parts = vec![
-            format!("Whisper {}", self.transcription.model),
+            crate::speech_model_label(&self.transcription.model),
             language_name(&self.transcription.language).to_string(),
             if self.llm.provider == "api" {
                 let model = if self.llm.model.is_empty() {
@@ -158,6 +158,10 @@ pub fn language_name(code: &str) -> &str {
         "pl" => "Polish",
         "ja" => "Japanese",
         "zh" => "Chinese",
+        "ar" => "Arabic",
+        "el" => "Greek",
+        "ko" => "Korean",
+        "vi" => "Vietnamese",
         "auto" => "Auto language",
         other => other,
     }
@@ -536,5 +540,13 @@ mod tests {
             s,
             "Whisper medium · English · qwen3-4b · Mic only · Speakers"
         );
+    }
+
+    #[test]
+    fn summary_names_cohere_models() {
+        let mut config = AppConfig::default();
+        config.transcription.model = crate::COHERE_STT_NANO.into();
+        let summary = Snapshot::capture(&config).summary();
+        assert!(summary.starts_with("Cohere Transcribe 2 Nano ·"));
     }
 }
