@@ -38,6 +38,27 @@ const PREVIEW_MIN_SAMPLES: usize = 6_400;
 const PREVIEW_STEP_SAMPLES: usize = 8_000;
 /// A finished preview can stand in for the final pass when the buffer barely grew.
 const PREVIEW_REUSE_SLACK: usize = 4_800;
+/// Trial: Cohere waits at least this long before saving a line. Revert the
+/// commit that introduced this constant to follow "End a sentence after" again.
+const LIVE_COMMIT_PAUSE_SECONDS: f32 = 2.0;
+/// Trial: continuous Cohere speech stays on one line at least this long.
+const LIVE_MIN_LINE_SECONDS: f32 = 30.0;
+
+fn commit_pause_seconds(configured: f32, live: bool) -> f32 {
+    if live {
+        configured.max(LIVE_COMMIT_PAUSE_SECONDS)
+    } else {
+        configured
+    }
+}
+
+fn line_limit_seconds(configured: f32, live: bool) -> f32 {
+    if live {
+        configured.max(LIVE_MIN_LINE_SECONDS)
+    } else {
+        configured
+    }
+}
 
 /// Configuration for the pipeline.
 pub struct PipelineConfig {
@@ -120,9 +141,11 @@ pub async fn run_pipeline(input: PipelineInput) {
     let mut last_preview_samples: usize = 0;
 
     let sr = pipeline_config.sample_rate;
-    let pause_samples = (sr as f32 * pipeline_config.pause_seconds) as usize;
+    let pause_samples =
+        (sr as f32 * commit_pause_seconds(pipeline_config.pause_seconds, live_text)) as usize;
     let min_samples = (sr as f32 * pipeline_config.min_utterance_seconds) as usize;
-    let max_samples = (sr as f32 * pipeline_config.max_utterance_seconds) as usize;
+    let max_samples =
+        (sr as f32 * line_limit_seconds(pipeline_config.max_utterance_seconds, live_text)) as usize;
 
     let mut speech_buffer: Vec<f32> = Vec::new();
     let mut silence_count: usize = 0;
@@ -901,6 +924,15 @@ mod tests {
         assert_eq!(lines[1].text, "good morning");
         assert_eq!(lines[1].speaker.as_deref(), Some("Remote 2"));
         assert!(lines[0].embedding.is_some());
+    }
+
+    #[test]
+    fn live_transcription_waits_through_a_short_pause() {
+        assert!((commit_pause_seconds(0.5, true) - 2.0).abs() < 0.01);
+        assert!((commit_pause_seconds(3.0, true) - 3.0).abs() < 0.01);
+        assert!((commit_pause_seconds(0.5, false) - 0.5).abs() < 0.01);
+        assert!((line_limit_seconds(12.0, true) - 30.0).abs() < 0.01);
+        assert!((line_limit_seconds(12.0, false) - 12.0).abs() < 0.01);
     }
 
     #[test]

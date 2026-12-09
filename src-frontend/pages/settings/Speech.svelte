@@ -116,7 +116,7 @@
           <NumberInput value={c.vad.webrtc.aggressiveness} min={0} max={3} onsave={(v) => setValue("vad.webrtc.aggressiveness", v)} />
         </Row>
       {/if}
-      <Row label="End a sentence after" hint="Silence needed before a sentence is saved." next>
+      <Row label="End a sentence after" hint="Silence needed before a sentence is saved. Cohere waits at least 2 seconds, so a short pause stays on the same line." next>
         <NumberInput value={c.vad.pause_seconds} min={0.1} max={5} step={0.1} unit="s" onsave={(v) => setValue("vad.pause_seconds", v)} />
       </Row>
       <Row label="Shortest sentence" next>
