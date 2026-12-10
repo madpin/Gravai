@@ -1,15 +1,14 @@
-//! Meeting app detection via process monitoring + network port checks.
+//! Meeting app detection via process monitoring.
 //!
-//! Uses `ps` command to check running processes (no Screen Recording permission needed),
-//! then confirms an *active* meeting by verifying UDP network connections.
-//!
-//! Background: many meeting apps (Zoom, Teams) run as background processes for
-//! notifications even when not in a call.  They only open UDP connections to their
-//! media servers once a meeting actually starts, so counting UDP sockets is the
-//! most reliable cross-platform indicator of an active call.
+//! Uses `ps` to see which meeting apps are running (no Screen Recording
+//! permission), then confirms an active call. Zoom, Teams, and the other
+//! dedicated meeting apps only open extra UDP sockets once media is flowing.
+//! Slack is different: the app stays open all day and its normal traffic is
+//! already UDP, so a socket count reports a huddle that is not happening.
+//! A Slack huddle is confirmed by the app capturing microphone input.
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::{debug, info};
 
 /// Describes how to confirm a process is actually in an active meeting.
@@ -18,7 +17,12 @@ enum ConfirmStrategy {
     /// Process name alone is sufficient (e.g. CptHost only spawns during Zoom calls).
     ProcessOnly,
     /// Run `lsof -i 4UDP | grep <pattern>` and require count > 1.
+    ///
+    /// Right for apps that sit idle with at most one UDP socket. Wrong for
+    /// Slack, whose everyday traffic is UDP.
     UdpConnections(&'static str),
+    /// Bundle id (helpers included) is capturing microphone input.
+    MicrophoneInput(&'static str),
 }
 
 struct MeetingProcess {
@@ -28,6 +32,11 @@ struct MeetingProcess {
     app_name: &'static str,
     /// How to confirm the process represents an active meeting.
     confirm: ConfirmStrategy,
+    /// Consecutive polls the signal must hold before a meeting starts, and
+    /// stay gone before it ends. One poll is enough for a stable signal.
+    /// Slack's microphone opens for voice messages too, so a huddle has to
+    /// hold across two polls (about 10 seconds) before it is recorded.
+    confirm_polls: u8,
 }
 
 /// Known meeting app process names and their display names.
@@ -37,36 +46,44 @@ const MEETING_PROCESSES: &[MeetingProcess] = &[
         process: "zoom.us",
         app_name: "Zoom",
         confirm: ConfirmStrategy::UdpConnections("zoom"),
+        confirm_polls: 1,
     },
     // CptHost is Zoom's dedicated call-host process — only spawns during a call.
     MeetingProcess {
         process: "CptHost",
         app_name: "Zoom",
         confirm: ConfirmStrategy::ProcessOnly,
+        confirm_polls: 1,
     },
     // Teams also idles in background; UDP confirms an active call.
     MeetingProcess {
         process: "Microsoft Teams",
         app_name: "Microsoft Teams",
         confirm: ConfirmStrategy::UdpConnections("Teams"),
+        confirm_polls: 1,
     },
-    // Slack & Discord helper renderers can be any tab, but audio call activity
-    // causes a burst of UDP traffic, so UDP > 1 is a reasonable gate.
+    // The Slack renderer is open whenever Slack is. QUIC and other idle
+    // traffic already use UDP, so a socket count starts a recording with
+    // nobody in a huddle. Microphone capture is the huddle signal. The
+    // helper's bundle id is `com.tinyspeck.slackmacgap.helper`.
     MeetingProcess {
         process: "Slack Helper (Renderer)",
         app_name: "Slack Huddle",
-        confirm: ConfirmStrategy::UdpConnections("Slack"),
+        confirm: ConfirmStrategy::MicrophoneInput("com.tinyspeck.slackmacgap"),
+        confirm_polls: 2,
     },
     MeetingProcess {
         process: "Discord Helper (Renderer)",
         app_name: "Discord",
         confirm: ConfirmStrategy::UdpConnections("Discord"),
+        confirm_polls: 1,
     },
     // Webex keeps a process open; UDP gate avoids false positives.
     MeetingProcess {
         process: "Webex",
         app_name: "WebEx",
         confirm: ConfirmStrategy::UdpConnections("Webex"),
+        confirm_polls: 1,
     },
     // FaceTime runs as a background app; UDP confirms an active call.
     // callservicesd is the macOS call daemon — it opens UDP during any live call,
@@ -75,6 +92,7 @@ const MEETING_PROCESSES: &[MeetingProcess] = &[
         process: "FaceTime",
         app_name: "FaceTime",
         confirm: ConfirmStrategy::UdpConnections("FaceTime|callservicesd"),
+        confirm_polls: 1,
     },
 ];
 
@@ -104,6 +122,10 @@ pub struct DetectedMeeting {
     pub app_name: String,
     pub bundle_id: Option<String>,
     pub source: String,
+    /// Consecutive polls this signal must hold before the detector reports
+    /// the meeting, and stay absent before it reports the end.
+    #[serde(skip)]
+    pub confirm_polls: u8,
 }
 
 /// Check for active meeting apps.
@@ -132,11 +154,12 @@ pub fn detect_meeting_apps() -> Vec<DetectedMeeting> {
             ConfirmStrategy::UdpConnections(grep_pattern) => {
                 is_in_active_meeting_via_udp(grep_pattern)
             }
+            ConfirmStrategy::MicrophoneInput(bundle_id) => is_capturing_microphone(bundle_id),
         };
 
         if !active {
             debug!(
-                "{} process found but no active UDP connections — skipping",
+                "{} process found but no active call signal — skipping",
                 mp.app_name
             );
             continue;
@@ -154,7 +177,9 @@ pub fn detect_meeting_apps() -> Vec<DetectedMeeting> {
             source: match mp.confirm {
                 ConfirmStrategy::ProcessOnly => "process".into(),
                 ConfirmStrategy::UdpConnections(_) => "process+udp".into(),
+                ConfirmStrategy::MicrophoneInput(_) => "microphone".into(),
             },
+            confirm_polls: mp.confirm_polls.max(1),
         });
     }
 
@@ -287,11 +312,277 @@ fn parse_process_names(output: &str) -> Vec<String> {
         .collect()
 }
 
+/// True when `bundle_id` is the app or one of its helpers (`<id>.helper`).
+fn bundle_belongs_to(bundle_id: &str, app_bundle_id: &str) -> bool {
+    bundle_id == app_bundle_id
+        || bundle_id
+            .strip_prefix(app_bundle_id)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// `running_input` is the bundle id of every process that currently has an
+/// active microphone stream.
+fn any_bundle_capturing<'a>(
+    running_input: impl IntoIterator<Item = &'a str>,
+    app_bundle_id: &str,
+) -> bool {
+    running_input
+        .into_iter()
+        .any(|bundle_id| bundle_belongs_to(bundle_id, app_bundle_id))
+}
+
+/// One app's in-progress start or end. A meeting is reported only after
+/// `need` consecutive observations, and ended only after `need` consecutive
+/// misses. That keeps a single noisy sample from opening a session.
+struct AppSignal {
+    seen: u8,
+    missed: u8,
+    need: u8,
+    active: bool,
+}
+
+#[derive(Default)]
+struct AppSignalMemory {
+    tracks: HashMap<String, AppSignal>,
+}
+
+impl AppSignalMemory {
+    /// `observed` is `(app name, polls required)` for every app whose call
+    /// signal is true on this tick.
+    fn advance(&mut self, observed: &[(&str, u8)]) -> (Vec<String>, Vec<String>) {
+        let mut present: HashMap<&str, u8> = HashMap::new();
+        for (name, polls) in observed {
+            present.insert(*name, (*polls).max(1));
+        }
+
+        let mut started = Vec::new();
+        for (name, need) in &present {
+            let track = self.tracks.entry((*name).to_string()).or_insert(AppSignal {
+                seen: 0,
+                missed: 0,
+                need: *need,
+                active: false,
+            });
+            track.need = *need;
+            track.seen = track.seen.saturating_add(1).min(track.need);
+            track.missed = 0;
+            if !track.active && track.seen >= track.need {
+                track.active = true;
+                started.push((*name).to_string());
+            }
+        }
+
+        let mut ended = Vec::new();
+        let names: Vec<String> = self.tracks.keys().cloned().collect();
+        for name in names {
+            if present.contains_key(name.as_str()) {
+                continue;
+            }
+            let Some(track) = self.tracks.get_mut(&name) else {
+                continue;
+            };
+            track.seen = 0;
+            track.missed = track.missed.saturating_add(1);
+            if track.active && track.missed >= track.need {
+                track.active = false;
+                ended.push(name.clone());
+            }
+            if !track.active {
+                self.tracks.remove(&name);
+            }
+        }
+
+        (started, ended)
+    }
+}
+
+/// True when `app_bundle_id` or one of its helper processes is capturing the
+/// microphone. A query failure is not a meeting: Slack's idle UDP traffic
+/// used to take that failure path and record a huddle that was not happening.
+fn is_capturing_microphone(app_bundle_id: &str) -> bool {
+    match microphone_input_bundle_ids() {
+        Some(bundles) => {
+            let capturing = any_bundle_capturing(bundles.iter().map(String::as_str), app_bundle_id);
+            if capturing {
+                debug!("{app_bundle_id} is capturing microphone input");
+            }
+            capturing
+        }
+        None => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn microphone_input_bundle_ids() -> Option<Vec<String>> {
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectHasProperty(object_id: u32, address: *const AudioObjectPropertyAddress)
+            -> u8;
+        fn AudioObjectGetPropertyDataSize(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const std::ffi::c_void,
+            out_size: *mut u32,
+        ) -> i32;
+        fn AudioObjectGetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const std::ffi::c_void,
+            io_size: *mut u32,
+            out_data: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringGetCString(
+            string: *const std::ffi::c_void,
+            buffer: *mut i8,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(value: *const std::ffi::c_void);
+    }
+
+    const fn fourcc(bytes: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*bytes)
+    }
+
+    const SYSTEM: u32 = 1;
+    const SCOPE_GLOBAL: u32 = fourcc(b"glob");
+    const PROCESS_LIST: u32 = fourcc(b"prs#");
+    const BUNDLE_ID: u32 = fourcc(b"pbid");
+    const RUNNING_INPUT: u32 = fourcc(b"piri");
+    const UTF8: u32 = 0x0800_0100;
+    const MAX_PROCESSES: usize = 1024;
+
+    fn address(selector: u32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress {
+            selector,
+            scope: SCOPE_GLOBAL,
+            element: 0,
+        }
+    }
+
+    fn running_input(id: u32) -> bool {
+        let addr = address(RUNNING_INPUT);
+        let mut value = 0u32;
+        let mut size = std::mem::size_of_val(&value) as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                &mut value as *mut u32 as *mut std::ffi::c_void,
+            )
+        };
+        status == 0 && value != 0
+    }
+
+    fn bundle_id(id: u32) -> Option<String> {
+        let addr = address(BUNDLE_ID);
+        let mut string: *const std::ffi::c_void = std::ptr::null();
+        let mut size = std::mem::size_of_val(&string) as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                &mut string as *mut *const std::ffi::c_void as *mut std::ffi::c_void,
+            )
+        };
+        if status != 0 || string.is_null() {
+            return None;
+        }
+        let mut buffer = [0u8; 256];
+        let copied = unsafe {
+            CFStringGetCString(
+                string,
+                buffer.as_mut_ptr() as *mut i8,
+                buffer.len() as isize,
+                UTF8,
+            )
+        };
+        unsafe { CFRelease(string) };
+        if copied == 0 {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_bytes_until_nul(&buffer)
+                .ok()?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    let list = address(PROCESS_LIST);
+    if unsafe { AudioObjectHasProperty(SYSTEM, &list) } == 0 {
+        debug!("Core Audio process list is unavailable");
+        return None;
+    }
+    let mut byte_size = 0u32;
+    if unsafe { AudioObjectGetPropertyDataSize(SYSTEM, &list, 0, std::ptr::null(), &mut byte_size) }
+        != 0
+    {
+        debug!("Core Audio process list size failed");
+        return None;
+    }
+    let count = (byte_size as usize) / std::mem::size_of::<u32>();
+    if count == 0 || count > MAX_PROCESSES {
+        debug!("Core Audio process list has {count} entries");
+        return None;
+    }
+    let mut ids = vec![0u32; count];
+    let mut io_size = (ids.len() * std::mem::size_of::<u32>()) as u32;
+    if unsafe {
+        AudioObjectGetPropertyData(
+            SYSTEM,
+            &list,
+            0,
+            std::ptr::null(),
+            &mut io_size,
+            ids.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+    } != 0
+    {
+        debug!("Core Audio process list read failed");
+        return None;
+    }
+
+    let mut capturing = Vec::new();
+    for id in ids {
+        if running_input(id) {
+            if let Some(bundle) = bundle_id(id) {
+                capturing.push(bundle);
+            }
+        }
+    }
+    Some(capturing)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn microphone_input_bundle_ids() -> Option<Vec<String>> {
+    None
+}
+
 /// A background meeting detector that polls periodically.
 pub struct MeetingDetector {
     poll_interval: std::time::Duration,
     allowed_apps: HashSet<String>,
-    last_detected: HashSet<String>,
+    signals: AppSignalMemory,
 }
 
 impl MeetingDetector {
@@ -299,30 +590,26 @@ impl MeetingDetector {
         Self {
             poll_interval: std::time::Duration::from_secs(5),
             allowed_apps: config.allowed_apps.iter().cloned().collect(),
-            last_detected: HashSet::new(),
+            signals: AppSignalMemory::default(),
         }
     }
 
     /// Poll once.
-    /// Returns `(new_meetings, ended_app_names)` — meetings newly detected
-    /// this tick, and app names that were active last tick but are gone now.
+    /// Returns `(new_meetings, ended_app_names)` — meetings whose signal has
+    /// held long enough to count, and meetings whose signal has been gone
+    /// long enough to count as ended.
     pub fn poll(&mut self) -> (Vec<DetectedMeeting>, Vec<String>) {
         let current = detect_meeting_apps();
-        let current_names: HashSet<String> = current.iter().map(|d| d.app_name.clone()).collect();
-
-        let new_meetings: Vec<DetectedMeeting> = current
-            .into_iter()
-            .filter(|d| !self.last_detected.contains(&d.app_name))
-            .collect();
-
-        let ended: Vec<String> = self
-            .last_detected
+        let observed: Vec<(&str, u8)> = current
             .iter()
-            .filter(|n| !current_names.contains(*n))
-            .cloned()
+            .map(|meeting| (meeting.app_name.as_str(), meeting.confirm_polls))
             .collect();
-
-        self.last_detected = current_names;
+        let (started, ended) = self.signals.advance(&observed);
+        let started: HashSet<String> = started.into_iter().collect();
+        let new_meetings = current
+            .into_iter()
+            .filter(|meeting| started.contains(&meeting.app_name))
+            .collect();
         (new_meetings, ended)
     }
 
@@ -409,8 +696,82 @@ mod tests {
     }
 
     #[test]
+    fn microphone_query_does_not_treat_an_unknown_app_as_a_call() {
+        let _ = microphone_input_bundle_ids();
+        assert!(!is_capturing_microphone("com.example.gravai-not-a-call"));
+    }
+
+    #[test]
     fn udp_check_does_not_panic() {
         // Just verify lsof runs without panicking; result depends on system state.
         let _ = is_in_active_meeting_via_udp("nonexistent_app_xyz");
+    }
+
+    #[test]
+    fn slack_huddle_requires_microphone_not_a_udp_count() {
+        let slack = MEETING_PROCESSES
+            .iter()
+            .find(|app| app.app_name == "Slack Huddle")
+            .expect("slack huddle rule");
+        assert!(matches!(
+            slack.confirm,
+            ConfirmStrategy::MicrophoneInput("com.tinyspeck.slackmacgap")
+        ));
+        assert_eq!(slack.confirm_polls, 2);
+    }
+
+    #[test]
+    fn idle_slack_is_not_capturing_and_a_helper_in_a_huddle_is() {
+        const SLACK: &str = "com.tinyspeck.slackmacgap";
+        // Open Slack registers its audio helper with Core Audio and still
+        // has no input stream. Other apps using the mic do not count.
+        assert!(!any_bundle_capturing([], SLACK));
+        assert!(!any_bundle_capturing(["com.apple.CoreSpeech"], SLACK));
+        assert!(!any_bundle_capturing(
+            ["com.tinyspeck.slackmacgapextra"],
+            SLACK
+        ));
+        assert!(any_bundle_capturing(
+            ["com.tinyspeck.slackmacgap.helper"],
+            SLACK
+        ));
+        assert!(any_bundle_capturing([SLACK], SLACK));
+    }
+
+    #[test]
+    fn one_slack_blip_does_not_start_or_end_a_meeting() {
+        let mut memory = AppSignalMemory::default();
+        let (started, ended) = memory.advance(&[("Slack Huddle", 2)]);
+        assert!(started.is_empty());
+        assert!(ended.is_empty());
+
+        let (started, ended) = memory.advance(&[]);
+        assert!(started.is_empty());
+        assert!(ended.is_empty());
+        assert!(memory.tracks.is_empty());
+    }
+
+    #[test]
+    fn slack_huddle_starts_after_two_polls_and_ends_after_two_misses() {
+        let mut memory = AppSignalMemory::default();
+        assert!(memory.advance(&[("Slack Huddle", 2)]).0.is_empty());
+        let (started, _) = memory.advance(&[("Slack Huddle", 2)]);
+        assert_eq!(started, vec!["Slack Huddle".to_string()]);
+
+        let (started, ended) = memory.advance(&[]);
+        assert!(started.is_empty());
+        assert!(ended.is_empty());
+        let (_, ended) = memory.advance(&[]);
+        assert_eq!(ended, vec!["Slack Huddle".to_string()]);
+    }
+
+    #[test]
+    fn stable_call_signal_still_starts_and_ends_on_one_poll() {
+        let mut memory = AppSignalMemory::default();
+        let (started, ended) = memory.advance(&[("Zoom", 1)]);
+        assert_eq!(started, vec!["Zoom".to_string()]);
+        assert!(ended.is_empty());
+        let (_, ended) = memory.advance(&[]);
+        assert_eq!(ended, vec!["Zoom".to_string()]);
     }
 }
