@@ -39,15 +39,14 @@ impl WeSpeakerEmbedder {
             return None;
         }
 
-        let session = match Session::builder()
-            .and_then(|mut builder| builder.commit_from_file(model_path))
-        {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::warn!("Failed to load speaker embedding model: {error}");
-                return None;
-            }
-        };
+        let session =
+            match Session::builder().and_then(|mut builder| builder.commit_from_file(model_path)) {
+                Ok(session) => session,
+                Err(error) => {
+                    tracing::warn!("Failed to load speaker embedding model: {error}");
+                    return None;
+                }
+            };
         let input_name = session
             .inputs()
             .first()

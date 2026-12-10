@@ -1,13 +1,18 @@
 //! Session-scoped speaker identities.
 //!
-//! Live labeling matches each turn to a centroid. Stopping a recording
-//! clusters every stored embedding once, so an early mistake can be corrected
-//! without touching a name the user set.
+//! Live labeling matches each turn to a centroid. A voice is named only after
+//! a second turn agrees, so one odd line stays "Remote" instead of becoming
+//! Remote 7. Stopping a recording clusters every stored embedding once, then
+//! folds a single line into the nearest speaker who spoke more than once.
+//! A name the user set is left as they wrote it.
 
 use std::collections::{HashMap, HashSet};
 
 /// Cosine similarity that keeps two turns on the same person.
-pub(crate) const MATCH_THRESHOLD: f32 = 0.75;
+///
+/// On meeting audio this WeSpeaker model scores the same person around
+/// 0.55–0.85. Different people stay under about 0.50.
+pub(crate) const MATCH_THRESHOLD: f32 = 0.55;
 const HYSTERESIS: f32 = 0.05;
 const MIN_ENROLL_MS: u64 = 1_000;
 const EMA_ALPHA: f32 = 0.1;
@@ -22,6 +27,8 @@ pub struct SpeakerBank {
     max_speakers: usize,
     centroids: Vec<Centroid>,
     last_label: Option<String>,
+    /// A voice heard once, waiting for a second agreeing turn before it is named.
+    pending: Option<Vec<f32>>,
 }
 
 impl SpeakerBank {
@@ -30,6 +37,7 @@ impl SpeakerBank {
             max_speakers: max_speakers.max(1),
             centroids: Vec::new(),
             last_label: None,
+            pending: None,
         }
     }
 
@@ -38,6 +46,7 @@ impl SpeakerBank {
     }
 
     /// Label one turn. A clip shorter than a second never opens a new Remote.
+    /// A longer clip that matches nobody is held until a second one agrees.
     pub fn assign(&mut self, embedding: &[f32], duration_ms: u64) -> String {
         let Some(embedding) = unit(embedding) else {
             return "Remote".to_string();
@@ -47,7 +56,9 @@ impl SpeakerBank {
             if duration_ms < MIN_ENROLL_MS {
                 return "Remote".to_string();
             }
-            return self.enroll(embedding);
+            return self
+                .confirm_pending(&embedding)
+                .unwrap_or_else(|| "Remote".to_string());
         }
 
         let scores: Vec<f32> = self
@@ -62,7 +73,10 @@ impl SpeakerBank {
             && duration_ms >= MIN_ENROLL_MS
             && self.centroids.len() < self.max_speakers
         {
-            return self.enroll(embedding);
+            if let Some(label) = self.confirm_pending(&embedding) {
+                return label;
+            }
+            return "Remote".to_string();
         }
 
         let mut chosen = best;
@@ -86,6 +100,19 @@ impl SpeakerBank {
         let label = self.centroids[chosen].label.clone();
         self.last_label = Some(label.clone());
         label
+    }
+
+    /// Name a voice once two turns agree. The first turn stays unnamed.
+    fn confirm_pending(&mut self, embedding: &[f32]) -> Option<String> {
+        let Some(pending) = self.pending.take() else {
+            self.pending = Some(embedding.to_vec());
+            return None;
+        };
+        if dot(&pending, embedding) >= MATCH_THRESHOLD {
+            return Some(self.enroll(average(&pending, embedding)));
+        }
+        self.pending = Some(embedding.to_vec());
+        None
     }
 
     fn enroll(&mut self, embedding: Vec<f32>) -> String {
@@ -115,6 +142,7 @@ pub struct SpeakerAssignment {
 }
 
 /// Merge turns that sound alike, capped at `max_speakers`.
+/// A cluster of one line then joins the nearest speaker with more lines.
 /// Locked names stay put and absorb matching automatic turns.
 pub fn cluster_speaker_embeddings(
     samples: &[EmbeddingSample],
@@ -211,6 +239,50 @@ pub fn cluster_speaker_embeddings(
         into.centroid = mean_vector(&into.members, &vector_of);
     }
 
+    // One line is not a person. Fold it into the nearest speaker who has
+    // more than one line. A name the user set on a single line stays put.
+    let established: Vec<(usize, Vec<f32>)> = clusters
+        .iter()
+        .enumerate()
+        .filter(|(_, cluster)| cluster.members.len() >= 2)
+        .map(|(index, cluster)| (index, cluster.centroid.clone()))
+        .collect();
+    if !established.is_empty() {
+        let singletons: Vec<usize> = clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, cluster)| cluster.members.len() == 1 && cluster.locked_name.is_none())
+            .map(|(index, _)| index)
+            .collect();
+        let mut fold_into = vec![None; clusters.len()];
+        for singleton in singletons {
+            let mut best: Option<(usize, f32)> = None;
+            for (target, centroid) in &established {
+                let similarity = dot(&clusters[singleton].centroid, centroid);
+                if best.is_none_or(|(_, best_sim)| similarity > best_sim) {
+                    best = Some((*target, similarity));
+                }
+            }
+            if let Some((target, _)) = best {
+                fold_into[singleton] = Some(target);
+            }
+        }
+        for (singleton, target) in fold_into.into_iter().enumerate() {
+            let Some(target) = target else {
+                continue;
+            };
+            let members = std::mem::take(&mut clusters[singleton].members);
+            let start_ms = clusters[singleton].start_ms;
+            let into = &mut clusters[target];
+            into.members.extend(members);
+            into.start_ms = into.start_ms.min(start_ms);
+        }
+        clusters.retain(|cluster| !cluster.members.is_empty());
+        for cluster in &mut clusters {
+            cluster.centroid = mean_vector(&cluster.members, &vector_of);
+        }
+    }
+
     let mut used: HashSet<String> = clusters
         .iter()
         .filter_map(|cluster| cluster.locked_name.clone())
@@ -264,6 +336,11 @@ fn mean_vector(members: &[usize], vector_of: &impl Fn(usize) -> Vec<f32>) -> Vec
     unit(&acc).unwrap_or(acc)
 }
 
+fn average(left: &[f32], right: &[f32]) -> Vec<f32> {
+    let summed: Vec<f32> = left.iter().zip(right).map(|(a, b)| a + b).collect();
+    unit(&summed).unwrap_or_else(|| left.to_vec())
+}
+
 fn update_centroid(centroid: &mut Vec<f32>, sample: &[f32]) {
     for (current, value) in centroid.iter_mut().zip(sample) {
         *current = (1.0 - EMA_ALPHA) * *current + EMA_ALPHA * *value;
@@ -315,17 +392,47 @@ mod tests {
     #[test]
     fn the_same_voice_keeps_one_remote() {
         let mut bank = SpeakerBank::new(4);
-        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.speaker_count(), 0);
         assert_eq!(bank.assign(&[0.99, 0.14106736], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote 1");
         assert_eq!(bank.speaker_count(), 1);
     }
 
     #[test]
-    fn a_second_voice_opens_the_next_remote() {
+    fn a_second_voice_opens_the_next_remote_after_it_repeats() {
         let mut bank = SpeakerBank::new(4);
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.speaker_count(), 1);
+        assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote 2");
+        assert_eq!(bank.speaker_count(), 2);
+    }
+
+    #[test]
+    fn a_new_voice_can_be_confirmed_after_someone_else_speaks() {
+        let mut bank = SpeakerBank::new(4);
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote");
         assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote 1");
         assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote 2");
         assert_eq!(bank.speaker_count(), 2);
+    }
+
+    #[test]
+    fn a_similar_voice_stays_on_the_same_remote() {
+        let mut bank = SpeakerBank::new(4);
+        let close = {
+            let y = (1.0 - 0.70f32 * 0.70).sqrt();
+            vec![0.70, y]
+        };
+        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&close, 2_000), "Remote 1");
+        assert_eq!(bank.assign(&close, 2_000), "Remote 1");
+        assert_eq!(bank.speaker_count(), 1);
     }
 
     #[test]
@@ -333,16 +440,22 @@ mod tests {
         let mut bank = SpeakerBank::new(4);
         assert_eq!(bank.assign(&[1.0, 0.0], 400), "Remote");
         assert_eq!(bank.speaker_count(), 0);
+        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote");
         assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote 1");
         assert_eq!(bank.assign(&[0.0, 1.0], 400), "Remote 1");
         assert_eq!(bank.speaker_count(), 1);
+        assert_eq!(bank.assign(&[0.0, 1.0], 2_000), "Remote");
+        assert_eq!(bank.speaker_count(), 1);
         assert_eq!(bank.assign(&[0.0, 1.0], 2_000), "Remote 2");
+        assert_eq!(bank.speaker_count(), 2);
     }
 
     #[test]
     fn the_cap_assigns_to_the_nearest_voice() {
         let mut bank = SpeakerBank::new(2);
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote");
         assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote");
         assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote 2");
         assert_eq!(bank.assign(&[0.0, 0.0, 1.0], 2_000), "Remote 1");
         assert_eq!(bank.speaker_count(), 2);
@@ -351,14 +464,18 @@ mod tests {
     #[test]
     fn a_near_tie_keeps_the_previous_remote() {
         let mut bank = SpeakerBank::new(4);
-        let second = {
-            let y = (1.0 - 0.70f32 * 0.70).sqrt();
-            vec![0.70, y]
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.assign(&[1.0, 0.0, 0.0], 2_000), "Remote 1");
+        assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote");
+        assert_eq!(bank.assign(&[0.0, 1.0, 0.0], 2_000), "Remote 2");
+        // Closer to Remote 1 by less than the hysteresis margin.
+        let query = {
+            let x = 0.60f32;
+            let y = 0.56f32;
+            let norm = (x * x + y * y).sqrt();
+            vec![x / norm, y / norm, 0.0]
         };
-        assert_eq!(bank.assign(&[1.0, 0.0], 2_000), "Remote 1");
-        assert_eq!(bank.assign(&second, 2_000), "Remote 2");
-        let y = (1.0 - 0.93f32 * 0.93).sqrt();
-        assert_eq!(bank.assign(&[0.93, y], 2_000), "Remote 2");
+        assert_eq!(bank.assign(&query, 2_000), "Remote 2");
     }
 
     #[test]
@@ -397,8 +514,65 @@ mod tests {
         let alex = assigned.iter().find(|a| a.utterance_id == 2).unwrap();
         let other = assigned.iter().find(|a| a.utterance_id == 3).unwrap();
         assert_eq!(alex.speaker, "Alex");
-        assert_eq!(other.speaker, "Remote 1");
+        assert_eq!(other.speaker, "Alex");
         assert!(assigned.iter().all(|a| a.utterance_id != 1));
+    }
+
+    #[test]
+    fn clustering_folds_a_single_line_into_the_nearer_repeated_voice() {
+        let samples = vec![
+            remote(1, vec![1.0, 0.0, 0.0], 0),
+            remote(2, vec![0.98, 0.2, 0.0], 1_000),
+            remote(3, vec![0.0, 1.0, 0.0], 2_000),
+            remote(4, vec![0.0, 0.98, 0.2], 3_000),
+            remote(5, vec![0.2, 0.0, 1.0], 4_000),
+        ];
+        let mut labels: Vec<_> = cluster_speaker_embeddings(&samples, 10)
+            .into_iter()
+            .map(|assignment| (assignment.utterance_id, assignment.speaker))
+            .collect();
+        labels.sort_by_key(|(id, _)| *id);
+        assert_eq!(labels[0].1, "Remote 1");
+        assert_eq!(labels[1].1, "Remote 1");
+        assert_eq!(labels[4].1, "Remote 1");
+        assert_eq!(labels[2].1, "Remote 2");
+        assert_eq!(labels[3].1, "Remote 2");
+    }
+
+    #[test]
+    fn clustering_keeps_single_lines_apart_when_nobody_repeats() {
+        let samples = vec![
+            remote(1, vec![1.0, 0.0], 0),
+            remote(2, vec![0.0, 1.0], 1_000),
+        ];
+        let mut labels: Vec<_> = cluster_speaker_embeddings(&samples, 4)
+            .into_iter()
+            .map(|assignment| (assignment.utterance_id, assignment.speaker))
+            .collect();
+        labels.sort_by_key(|(id, _)| *id);
+        assert_eq!(labels[0].1, "Remote 1");
+        assert_eq!(labels[1].1, "Remote 2");
+    }
+
+    #[test]
+    fn a_named_single_line_does_not_take_over_the_other_speaker() {
+        let samples = vec![
+            EmbeddingSample {
+                utterance_id: 1,
+                embedding: vec![0.0, 1.0],
+                locked_name: Some("Alex".into()),
+                start_ms: 0,
+            },
+            remote(2, vec![1.0, 0.0], 1_000),
+            remote(3, vec![0.99, 0.1], 2_000),
+        ];
+        let assigned = cluster_speaker_embeddings(&samples, 4);
+        assert!(assigned
+            .iter()
+            .all(|assignment| assignment.speaker == "Remote 1"));
+        assert!(assigned
+            .iter()
+            .all(|assignment| assignment.utterance_id != 1));
     }
 
     #[test]
