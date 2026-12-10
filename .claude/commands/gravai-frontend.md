@@ -30,7 +30,7 @@ src-frontend/
     ├── settings/              # Group, Row (hint/cost/"Next recording" tag), Toggle, Segmented, More, ModelPicker, TextInput, NumberInput, FolderInput
     ├── RecoveryDialog.svelte  # Launch prompt for recordings that didn't finish: convert / keep / delete (store in lib/recovery.ts)
     ├── RunBar.svelte          # Record summary line + saved setups / previous recordings / Save current as…
-    ├── TranscriptView.svelte  # Renders utterances (speaker-colored, timestamps)
+    ├── TranscriptView.svelte  # Renders utterances (speaker-colored, timestamps); double-click to rename a speaker; sticky saved-voice prompts ("Remote 1 sounds like Alex" confirm/dismiss, "Remember Alex's voice?")
     ├── StatusBar.svelte       # Bottom bar; also handles auto-start/stop and keyboard shortcuts
     ├── AlertBar.svelte        # Top stack of dismissible alerts
     ├── Icon.svelte            # lucide icon set renderer

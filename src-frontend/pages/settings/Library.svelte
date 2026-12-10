@@ -102,7 +102,42 @@
     await deleteModelFile(f.entry, f.kind).catch(() => {});
   }
 
-  onMount(() => { loadKnowledge(); loadStorage(); loadModels(); });
+  // ── Saved voices ─────────────────────────────────────────────────────
+  interface VoiceProfile { id: number; name: string; line_count: number; session_count: number; created_at: string; updated_at: string; }
+  let voices = $state<VoiceProfile[]>([]);
+  let renamingVoiceId = $state<number | null>(null);
+  let voiceName = $state("");
+  let voiceMsg = $state("");
+
+  async function loadVoices() {
+    try { voices = await invoke<VoiceProfile[]>("list_voice_profiles"); } catch (_) {}
+  }
+  function startVoiceRename(v: VoiceProfile) { renamingVoiceId = v.id; voiceName = v.name; voiceMsg = ""; }
+  async function saveVoiceName() {
+    if (renamingVoiceId === null) return;
+    try {
+      await invoke("rename_voice_profile", { id: renamingVoiceId, name: voiceName });
+      renamingVoiceId = null;
+      await loadVoices();
+    } catch (e) { voiceMsg = String(e); }
+  }
+  async function forgetVoice(v: VoiceProfile) {
+    if (!confirm(`Forget ${v.name}'s voice? Past transcripts keep the name.`)) return;
+    await invoke("delete_voice_profile", { id: v.id }).catch(() => {});
+    await loadVoices();
+  }
+  async function forgetAllVoices() {
+    if (!confirm(`Forget all ${voices.length} saved voices? Past transcripts keep their names.`)) return;
+    await invoke("delete_all_voice_profiles").catch(() => {});
+    await loadVoices();
+  }
+  function voiceStats(v: VoiceProfile): string {
+    const lines = `${v.line_count} line${v.line_count === 1 ? "" : "s"}`;
+    const meetings = `${v.session_count} meeting${v.session_count === 1 ? "" : "s"}`;
+    return `Learned from ${lines} in ${meetings}`;
+  }
+
+  onMount(() => { loadKnowledge(); loadVoices(); loadStorage(); loadModels(); });
 </script>
 
 <Group title="Knowledge" note="Names, acronyms, and project context. Transcript correction uses these to fix what Whisper gets wrong.">
@@ -128,6 +163,40 @@
       <button class="btn btn-xs btn-ghost" onclick={() => edit(null)}><Icon name="plus" size={12}/> Add entry</button>
     </div>
   {/if}
+</Group>
+
+<Group title="Saved voices" note="When a remote sounds like a saved voice, Gravai suggests the name and waits for you to confirm it. Voices stay on this Mac.">
+  {#each voices as v (v.id)}
+    {#if renamingVoiceId === v.id}
+      <div class="kb-edit">
+        <!-- svelte-ignore a11y_autofocus -->
+        <input class="input" bind:value={voiceName} maxlength={80} autofocus
+          onkeydown={(e) => { if (e.key === "Enter") saveVoiceName(); else if (e.key === "Escape") renamingVoiceId = null; }} />
+        <div class="kb-actions">
+          {#if voiceMsg}<span class="kb-msg">{voiceMsg}</span>{/if}
+          <button class="btn btn-xs btn-ghost" onclick={() => (renamingVoiceId = null)}>Cancel</button>
+          <button class="btn btn-xs btn-accent" disabled={!voiceName.trim()} onclick={saveVoiceName}>Save</button>
+        </div>
+      </div>
+    {:else}
+      <div class="kb-row">
+        <div class="kb-text">
+          <span class="kb-name">{v.name}</span>
+          <span class="kb-ctx">{voiceStats(v)}</span>
+        </div>
+        <button class="icon-btn" title="Rename" aria-label="Rename {v.name}" onclick={() => startVoiceRename(v)}><Icon name="pencil" size={13}/></button>
+        <button class="icon-btn danger" title="Forget voice" aria-label="Forget {v.name}'s voice" onclick={() => forgetVoice(v)}><Icon name="trash" size={13}/></button>
+      </div>
+    {/if}
+  {/each}
+  <div class="add-row">
+    {#if voices.length}
+      <span class="spacer"></span>
+      <button class="btn btn-xs btn-ghost" onclick={forgetAllVoices}>Forget all voices</button>
+    {:else}
+      <span class="empty">No saved voices yet. Double-click a remote's name in a transcript to rename it, then choose Remember.</span>
+    {/if}
+  </div>
 </Group>
 
 {#snippet editor()}
@@ -209,6 +278,7 @@
   .kb-msg { font-size: 12px; color: var(--danger); margin-right: auto; }
   .add-row { display: flex; align-items: center; gap: 10px; padding: 10px 18px; }
   .empty { font-size: 12px; color: var(--text-tertiary); }
+  .spacer { flex: 1; }
   .icon-btn { background: none; border: none; color: var(--text-tertiary); cursor: pointer; padding: 4px; border-radius: 4px; display: flex; }
   .icon-btn:hover { background: var(--bg-elevated); color: var(--text-primary); }
   .icon-btn.danger:hover { color: var(--danger); }

@@ -192,15 +192,110 @@
     if (!name || !sessionId || !editingSpeakerOriginal) { cancelEdit(); return; }
     if (name === editingSpeakerOriginal) { cancelEdit(); return; }
     try {
-      await invoke("rename_speaker_in_session", { sessionId, oldSpeaker: editingSpeakerOriginal, newSpeaker: name });
-      // Transfer color so the tag keeps its colour after rename
-      if (speakerColorMap[editingSpeakerOriginal] && !speakerColorMap[name]) {
-        speakerColorMap[name] = speakerColorMap[editingSpeakerOriginal];
-      }
-      speakerOverrides[editingSpeakerOriginal] = name;
+      const outcome: RenameOutcome = await invoke("rename_speaker_in_session", { sessionId, oldSpeaker: editingSpeakerOriginal, newSpeaker: name });
+      applyRename(editingSpeakerOriginal, name);
       cancelEdit();
+      rememberOffer = outcome?.can_remember ? { speaker: name, exists: outcome.profile_exists } : null;
+      loadVoiceSuggestions();
     } catch (e) {
       renameError = String(e);
+    }
+  }
+
+  function applyRename(from: string, to: string) {
+    // Transfer color so the tag keeps its colour after rename
+    if (speakerColorMap[from] && !speakerColorMap[to]) {
+      speakerColorMap[to] = speakerColorMap[from];
+    }
+    speakerOverrides[from] = to;
+  }
+
+  // ── Saved voices ───────────────────────────────────────────────────────────
+  // A saved voice only suggests a name. Nothing is renamed or learned until
+  // the user confirms.
+
+  interface VoiceSuggestion { speaker: string; profile_id: number; name: string; score: number }
+  interface RenameOutcome { updated: number; withdrawn: number; can_remember: boolean; profile_exists: boolean }
+
+  let voiceSuggestions = $state<VoiceSuggestion[]>([]);
+  let rememberOffer = $state<{ speaker: string; exists: boolean } | null>(null);
+  let voiceNote = $state("");
+  let voiceBusy = $state(false);
+  let voiceNoteTimer: number | null = null;
+  let voiceLoadTimer: number | null = null;
+  let voiceLoadSeq = 0;
+
+  // A suggestion for a label the user already renamed here is stale.
+  let visibleSuggestions = $derived(voiceSuggestions.filter(s => !(s.speaker in speakerOverrides)));
+
+  async function loadVoiceSuggestions() {
+    const sid = sessionId;
+    const seq = ++voiceLoadSeq;
+    if (!sid) { voiceSuggestions = []; return; }
+    try {
+      const found: VoiceSuggestion[] = await invoke("get_voice_suggestions", { sessionId: sid });
+      if (seq === voiceLoadSeq && sid === sessionId) voiceSuggestions = Array.isArray(found) ? found : [];
+    } catch (_) {
+      if (seq === voiceLoadSeq) voiceSuggestions = [];
+    }
+  }
+
+  // Re-check when lines arrive or labels change, at most every 1.5 s.
+  let voiceKey = $derived(`${sessionId ?? ""}|${utterances.length}|${[...new Set(utterances.map(u => u.speaker))].join("\u0001")}`);
+  $effect(() => {
+    void voiceKey;
+    if (voiceLoadTimer) clearTimeout(voiceLoadTimer);
+    voiceLoadTimer = window.setTimeout(loadVoiceSuggestions, 1500);
+    return () => { if (voiceLoadTimer) clearTimeout(voiceLoadTimer); };
+  });
+
+  // A different recording starts with no pending prompt.
+  $effect(() => {
+    void sessionId;
+    rememberOffer = null;
+    voiceNote = "";
+  });
+
+  function flashVoiceNote(text: string) {
+    voiceNote = text;
+    if (voiceNoteTimer) clearTimeout(voiceNoteTimer);
+    voiceNoteTimer = window.setTimeout(() => { voiceNote = ""; }, 4000);
+  }
+
+  async function confirmVoice(s: VoiceSuggestion) {
+    if (!sessionId || voiceBusy) return;
+    voiceBusy = true;
+    try {
+      const res: { name: string } = await invoke("confirm_voice_suggestion", { sessionId, speaker: s.speaker, profileId: s.profile_id });
+      applyRename(s.speaker, res?.name ?? s.name);
+      flashVoiceNote(`Named ${res?.name ?? s.name}. Their saved voice learned from this meeting.`);
+    } catch (e) {
+      flashVoiceNote(String(e));
+    } finally {
+      voiceBusy = false;
+      loadVoiceSuggestions();
+    }
+  }
+
+  async function dismissVoice(s: VoiceSuggestion) {
+    if (!sessionId) return;
+    voiceSuggestions = voiceSuggestions.filter(x => x !== s);
+    try { await invoke("dismiss_voice_suggestion", { sessionId, speaker: s.speaker, profileId: s.profile_id }); } catch (_) {}
+    loadVoiceSuggestions();
+  }
+
+  async function rememberVoice() {
+    if (!sessionId || !rememberOffer || voiceBusy) return;
+    const { speaker, exists } = rememberOffer;
+    voiceBusy = true;
+    try {
+      await invoke("remember_voice", { sessionId, speaker });
+      rememberOffer = null;
+      flashVoiceNote(exists ? `Updated ${speaker}'s saved voice.` : `Saved. Gravai will suggest ${speaker} in later meetings.`);
+    } catch (e) {
+      flashVoiceNote(String(e));
+    } finally {
+      voiceBusy = false;
     }
   }
 
@@ -247,6 +342,32 @@
   {#if utterances.length === 0 && drafts.length === 0}
     <div class="empty-state">No transcript yet.</div>
   {:else}
+    {#if sessionId && (visibleSuggestions.length > 0 || rememberOffer || voiceNote)}
+      <div class="voice-prompts" role="status" title="Saved voices stay on this Mac. Gravai only suggests a name; you decide.">
+        {#each visibleSuggestions as s (s.speaker)}
+          <div class="voice-prompt">
+            <span class="speaker-tag" style="color: {getSpeakerColor(s.speaker)}">{s.speaker}</span>
+            <span class="voice-text">sounds like <strong>{s.name}</strong></span>
+            <span class="voice-actions">
+              <button class="btn btn-xs btn-accent" disabled={voiceBusy} onclick={() => confirmVoice(s)}>It's {s.name}</button>
+              <button class="btn btn-xs btn-ghost" disabled={voiceBusy} onclick={() => dismissVoice(s)}>Not them</button>
+            </span>
+          </div>
+        {/each}
+        {#if rememberOffer}
+          <div class="voice-prompt">
+            <span class="voice-text">
+              {#if rememberOffer.exists}Add this voice to <strong>{rememberOffer.speaker}</strong>'s saved voice?{:else}Remember <strong>{rememberOffer.speaker}</strong>'s voice for later meetings?{/if}
+            </span>
+            <span class="voice-actions">
+              <button class="btn btn-xs btn-accent" disabled={voiceBusy} onclick={rememberVoice}>Remember</button>
+              <button class="btn btn-xs btn-ghost" disabled={voiceBusy} onclick={() => (rememberOffer = null)}>Not now</button>
+            </span>
+          </div>
+        {/if}
+        {#if voiceNote}<div class="voice-prompt voice-note">{voiceNote}</div>{/if}
+      </div>
+    {/if}
     {#if hiddenCount > 0}
       <div class="hidden-count-notice">{hiddenCount} earlier utterance{hiddenCount === 1 ? "" : "s"} not shown — view full transcript in Archive.</div>
     {/if}
@@ -352,6 +473,20 @@
   .transcript-bookmark-marker.clickable:hover {
     background: rgba(124, 108, 255, 0.08);
   }
+  .voice-prompts {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; flex-direction: column;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .voice-prompt {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 14px; font-size: 12px; color: var(--text-secondary);
+  }
+  .voice-prompt + .voice-prompt { border-top: 1px solid var(--border-subtle); }
+  .voice-text strong { color: var(--text-primary); font-weight: 600; }
+  .voice-actions { margin-left: auto; display: flex; gap: 6px; }
+  .voice-note { color: var(--text-tertiary); font-size: 11px; }
   .hidden-count-notice {
     padding: 6px 14px;
     font-size: 11px;

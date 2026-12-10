@@ -12,6 +12,7 @@ mod search;
 mod session;
 mod storage;
 mod tools;
+mod voices;
 
 pub use audio::*;
 pub use bookmarks::*;
@@ -25,6 +26,7 @@ pub use search::*;
 pub use session::*;
 pub use storage::*;
 pub use tools::*;
+pub use voices::*;
 
 use gravai_core::AppState;
 use std::sync::Arc;

@@ -350,11 +350,11 @@ fn update_centroid(centroid: &mut Vec<f32>, sample: &[f32]) {
     }
 }
 
-fn dot(left: &[f32], right: &[f32]) -> f32 {
+pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
-fn unit(values: &[f32]) -> Option<Vec<f32>> {
+pub(crate) fn unit(values: &[f32]) -> Option<Vec<f32>> {
     let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
     if !norm.is_finite() || norm < 1e-6 {
         return None;

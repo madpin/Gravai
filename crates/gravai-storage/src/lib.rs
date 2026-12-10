@@ -5,5 +5,5 @@ mod migrations;
 
 pub use database::{
     AudioArchivalRecord, BookmarkRecord, Database, KnowledgeEntry, SessionRecord,
-    SpeakerEmbeddingRow, SummaryRecord, UtteranceRecord,
+    SpeakerEmbeddingRow, SummaryRecord, UtteranceRecord, VoiceProfileRecord, VoiceSampleLink,
 };

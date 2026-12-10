@@ -81,6 +81,27 @@ pub struct SpeakerEmbeddingRow {
     pub start_ms: i64,
 }
 
+/// A saved voice. `embedding_sum` is the sum of every confirmed sample.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceProfileRecord {
+    pub id: i64,
+    pub name: String,
+    pub line_count: i64,
+    pub session_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Voice data stays in the backend.
+    #[serde(skip)]
+    pub embedding_sum: Vec<f32>,
+}
+
+/// One speaker in one session that taught a profile its voice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSampleLink {
+    pub profile_id: i64,
+    pub speaker: String,
+}
+
 fn embedding_blob(values: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for value in values {
@@ -852,6 +873,239 @@ impl Database {
                 start_ms: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
             })
         })?;
+        rows.collect()
+    }
+
+    // -- Voice profiles --
+
+    /// Every saved voice, by name, with its summed voice vector.
+    pub fn list_voice_profiles(&self) -> Result<Vec<VoiceProfileRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.created_at, p.updated_at, s.embedding_sum, s.line_count
+             FROM voice_profiles p
+             LEFT JOIN voice_profile_samples s ON s.profile_id = p.id
+             ORDER BY p.name COLLATE NOCASE ASC, p.id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut profiles: Vec<VoiceProfileRecord> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if profiles.last().is_none_or(|profile| profile.id != id) {
+                profiles.push(VoiceProfileRecord {
+                    id,
+                    name: row.get(1)?,
+                    line_count: 0,
+                    session_count: 0,
+                    created_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    embedding_sum: Vec::new(),
+                });
+            }
+            let Some(blob) = row.get::<_, Option<Vec<u8>>>(4)? else {
+                continue;
+            };
+            let sample = embedding_from_blob(&blob);
+            let profile = profiles.last_mut().expect("pushed above");
+            if profile.embedding_sum.is_empty() {
+                profile.embedding_sum = sample;
+            } else if profile.embedding_sum.len() == sample.len() {
+                for (total, value) in profile.embedding_sum.iter_mut().zip(sample) {
+                    *total += value;
+                }
+            } else {
+                // A sample from a different voice model cannot be added.
+                continue;
+            }
+            profile.line_count += row.get::<_, i64>(5)?;
+            profile.session_count += 1;
+        }
+        Ok(profiles)
+    }
+
+    /// The id of the saved voice with this name, ignoring case.
+    pub fn voice_profile_id_by_name(&self, name: &str) -> Result<Option<i64>, rusqlite::Error> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM voice_profiles WHERE name = ?1",
+            params![name.trim()],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    /// The saved voice's name.
+    pub fn voice_profile_name(&self, id: i64) -> Result<Option<String>, rusqlite::Error> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT name FROM voice_profiles WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    /// Find or create the saved voice called `name`. Returns its id.
+    pub fn ensure_voice_profile(&self, name: &str) -> Result<i64, rusqlite::Error> {
+        let name = name.trim();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO voice_profiles (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            params![name],
+        )?;
+        conn.query_row(
+            "SELECT id FROM voice_profiles WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+    }
+
+    /// Store what one speaker in one session sounds like for a profile.
+    /// Replaces that session's earlier sample, so confirming twice counts once.
+    pub fn upsert_voice_sample(
+        &self,
+        profile_id: i64,
+        session_id: &str,
+        speaker: &str,
+        embedding_sum: &[f32],
+        line_count: usize,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO voice_profile_samples
+                (profile_id, session_id, speaker, embedding_sum, line_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, session_id) DO UPDATE SET
+                speaker = excluded.speaker,
+                embedding_sum = excluded.embedding_sum,
+                line_count = excluded.line_count,
+                updated_at = datetime('now')",
+            params![
+                profile_id,
+                session_id,
+                speaker,
+                embedding_blob(embedding_sum),
+                line_count as i64
+            ],
+        )?;
+        conn.execute(
+            "UPDATE voice_profiles SET updated_at = datetime('now') WHERE id = ?1",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// Profiles that learned from a speaker in this session.
+    pub fn voice_samples_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<VoiceSampleLink>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, speaker FROM voice_profile_samples
+             WHERE session_id = ?1 ORDER BY profile_id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(VoiceSampleLink {
+                profile_id: row.get(0)?,
+                speaker: row.get(1)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Forget what `speaker` in this session taught any profile. A profile
+    /// left with no samples is deleted. Returns how many samples were removed.
+    pub fn withdraw_voice_samples(
+        &self,
+        session_id: &str,
+        speaker: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let removed = conn.execute(
+            "DELETE FROM voice_profile_samples WHERE session_id = ?1 AND speaker = ?2",
+            params![session_id, speaker],
+        )?;
+        if removed > 0 {
+            conn.execute(
+                "DELETE FROM voice_profiles
+                 WHERE id NOT IN (SELECT DISTINCT profile_id FROM voice_profile_samples)",
+                [],
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// Forget one profile's sample from one session. Used when a speaker no
+    /// longer has any voiced lines after relabeling.
+    pub fn delete_voice_sample(
+        &self,
+        profile_id: i64,
+        session_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM voice_profile_samples WHERE profile_id = ?1 AND session_id = ?2",
+            params![profile_id, session_id],
+        )?;
+        conn.execute(
+            "DELETE FROM voice_profiles WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM voice_profile_samples WHERE profile_id = ?1)",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// Rename a saved voice. Past transcripts keep the names they had.
+    pub fn rename_voice_profile(&self, id: i64, name: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE voice_profiles SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![name.trim(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_voice_profile(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let count = conn.execute("DELETE FROM voice_profiles WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    /// Forget every saved voice.
+    pub fn delete_all_voice_profiles(&self) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM voice_profiles", [])
+    }
+
+    /// "Not this person" for one speaker in one session.
+    pub fn dismiss_voice_suggestion(
+        &self,
+        session_id: &str,
+        speaker: &str,
+        profile_id: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO voice_suggestion_dismissals (session_id, speaker, profile_id)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, speaker, profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// (speaker, profile id) pairs the user said no to in this session.
+    pub fn voice_dismissals_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, i64)>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT speaker, profile_id FROM voice_suggestion_dismissals WHERE session_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
     }
 

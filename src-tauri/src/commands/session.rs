@@ -1110,6 +1110,16 @@ pub async fn stop_session(state: State<'_, Arc<AppState>>) -> Result<serde_json:
             session.config.features.diarization.max_speakers,
             &state.event_bus,
         );
+        if let Ok(db) = shared_db() {
+            if let Err(error) =
+                gravai_intelligence::diarization::voices::refresh_session_voice_samples(
+                    &db,
+                    &session.id,
+                )
+            {
+                warn!("Could not refresh saved voices: {error}");
+            }
+        }
     }
 
     // Signal the capture thread to stop and release mic + SCK resources
@@ -1198,7 +1208,8 @@ pub async fn search_utterances(query: String) -> Result<serde_json::Value, Strin
 }
 
 /// Rename a speaker within a session — updates every utterance whose speaker
-/// exactly matches `old_speaker`.
+/// exactly matches `old_speaker`. The old name was wrong, so a saved voice it
+/// taught in this session forgets it. Says whether the new name can be remembered.
 #[tauri::command]
 pub async fn rename_speaker_in_session(
     session_id: String,
@@ -1210,13 +1221,14 @@ pub async fn rename_speaker_in_session(
         return Err("Speaker name cannot be empty".into());
     }
     let db = shared_db()?;
-    let count = db
-        .rename_speaker_in_session(&session_id, &old_speaker, &new_speaker)
-        .map_err(|e| e.to_string())?;
-    if let Err(error) = db.lock_speaker_embeddings(&session_id, &new_speaker) {
-        warn!("Could not lock renamed speaker '{new_speaker}': {error}");
-    }
-    Ok(serde_json::json!({ "updated": count }))
+    let outcome = gravai_intelligence::diarization::voices::rename_session_speaker(
+        &db,
+        &session_id,
+        &old_speaker,
+        &new_speaker,
+    )
+    .map_err(|e| e.to_string())?;
+    serde_json::to_value(&outcome).map_err(|e| e.to_string())
 }
 
 /// Reassign automatic Remote labels from the voice vectors stored during the recording.

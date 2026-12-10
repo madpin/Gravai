@@ -50,6 +50,11 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
         "Speaker embeddings",
         include_str!("../sql/010_speaker_embeddings.sql"),
     ),
+    (
+        11,
+        "Voice profiles",
+        include_str!("../sql/011_voice_profiles.sql"),
+    ),
 ];
 
 /// Run all pending migrations. Creates the schema_version table if needed.

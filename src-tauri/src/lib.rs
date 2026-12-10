@@ -1014,6 +1014,15 @@ pub fn run() {
             commands::rename_session,
             commands::rename_speaker_in_session,
             commands::get_speaker_suggestions,
+            // Saved voices
+            commands::get_voice_suggestions,
+            commands::confirm_voice_suggestion,
+            commands::dismiss_voice_suggestion,
+            commands::remember_voice,
+            commands::list_voice_profiles,
+            commands::rename_voice_profile,
+            commands::delete_voice_profile,
+            commands::delete_all_voice_profiles,
             // Bookmarks
             captions::get_live_captions,
             captions::toggle_caption_overlay,

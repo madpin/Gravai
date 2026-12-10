@@ -66,6 +66,13 @@ pub trait DiarizationProvider: Send {
 - `EnergyDiarizer`: simple loudness-based speaker separation (built-in, no model needed)
 - `PyannoteDiarizer`: ONNX pyannote model-based (more accurate, ~model download required)
 - Selected via `FeaturesConfig.diarization_engine` in config
+- `bank.rs`: `SpeakerBank` labels remotes live (Remote 1, 2…) per recording; `cluster_speaker_embeddings` relabels on stop
+- `voices.rs` — saved voices across recordings. A match only *suggests* a name; the user confirms:
+  - `session_voice_suggestions(db, session_id) -> Vec<VoiceSuggestion>` — automatic speakers (≥2 voiced lines) vs saved profiles; centroid cosine ≥ `PROFILE_MATCH_THRESHOLD` (0.65), 0.05 margin over runner-up, one speaker per profile, skips names already used and dismissed pairs
+  - `confirm_voice_suggestion` renames + locks the speaker and adds the session as a profile sample
+  - `remember_voice(db, session, speaker, profile_id)` — upserts a (profile, session) sample; never for automatic labels (`is_automatic_label`)
+  - `rename_session_speaker` — the old name was wrong: withdraws that speaker's samples from any profile (empty profiles are deleted), renames, locks; returns `RenameOutcome { can_remember, profile_exists, .. }`
+  - `refresh_session_voice_samples` — re-syncs samples after stop-time clustering moves lines
 
 ### `sentiment/` — Emotion Classification
 ```rust

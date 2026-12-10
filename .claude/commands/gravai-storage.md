@@ -105,6 +105,22 @@ store_embedding(utterance_id: &str, embedding: &[f32]) -> Result<()>
 // Retrieved via semantic_search() — no direct getter needed
 ```
 
+### Speaker voices
+```rust
+insert_speaker_embedding(utterance_id: i64, embedding: &[f32])        // per remote line
+lock_speaker_embeddings(session_id, speaker) -> usize                 // user-named, kept by clustering
+speaker_embeddings_for_session(session_id) -> Vec<SpeakerEmbeddingRow>
+// Saved voices (migration 011)
+list_voice_profiles() -> Vec<VoiceProfileRecord>   // embedding_sum summed over samples (#[serde(skip)])
+voice_profile_id_by_name(name) / voice_profile_name(id) / ensure_voice_profile(name) -> i64
+upsert_voice_sample(profile_id, session_id, speaker, embedding_sum, line_count)
+voice_samples_for_session(session_id) -> Vec<VoiceSampleLink>
+withdraw_voice_samples(session_id, speaker) -> usize   // deletes profiles left empty
+delete_voice_sample(profile_id, session_id)
+rename_voice_profile(id, name) / delete_voice_profile(id) / delete_all_voice_profiles()
+dismiss_voice_suggestion(session_id, speaker, profile_id) / voice_dismissals_for_session(session_id)
+```
+
 ### Conversations (RAG Chat)
 ```rust
 create_conversation(session_id: Option<&str>) -> Result<String>  // returns conversation_id
@@ -128,6 +144,8 @@ get_active_knowledge_entries() -> Result<Vec<KnowledgeEntry>>  // for correction
 - `embeddings` table: utterance_id FK, `embedding` stored as BLOB (f32 array)
 - `conversations` + `conversation_messages` tables for RAG chat history
 - `knowledge` table for knowledge base
+- `utterance_speaker_embeddings` (010): voice vector per remote line, `locked` once the user renames
+- `voice_profiles` + `voice_profile_samples` (011): a profile is the sum of per-(profile, session) samples; samples have no FK to sessions so profiles outlive deleted meetings. `voice_suggestion_dismissals` (session, speaker, profile) cascades with the session
 - `migrations.rs` runs auto-migration on DB open (incremental version tracking)
 
 ## Tauri Commands

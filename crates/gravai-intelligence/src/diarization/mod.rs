@@ -2,11 +2,13 @@
 //!
 //! Segmentation finds turns inside one buffer. A speaker embedding plus
 //! [`SpeakerBank`] keeps those turns as the same Remote for the whole recording.
+//! [`voices`] suggests saved names for remotes across recordings.
 
 pub mod bank;
 pub mod embedder;
 mod fbank;
 pub mod pyannote;
+pub mod voices;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,6 +17,7 @@ use tracing::{debug, info};
 
 pub use bank::{cluster_speaker_embeddings, EmbeddingSample, SpeakerAssignment, SpeakerBank};
 pub use embedder::{SpeakerEmbedder, WeSpeakerEmbedder};
+pub use voices::{RenameOutcome, VoiceSuggestion};
 
 /// `~/.gravai/models/diarization/embedding.onnx`
 pub fn embedding_model_path() -> PathBuf {
