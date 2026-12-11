@@ -191,23 +191,57 @@
     const name = (newName ?? editValue).trim();
     if (!name || !sessionId || !editingSpeakerOriginal) { cancelEdit(); return; }
     if (name === editingSpeakerOriginal) { cancelEdit(); return; }
-    try {
-      const outcome: RenameOutcome = await invoke("rename_speaker_in_session", { sessionId, oldSpeaker: editingSpeakerOriginal, newSpeaker: name });
-      applyRename(editingSpeakerOriginal, name);
-      cancelEdit();
-      rememberOffer = outcome?.can_remember ? { speaker: name, exists: outcome.profile_exists } : null;
-      loadVoiceSuggestions();
-    } catch (e) {
-      renameError = String(e);
+    const display = editingSpeakerOriginal;
+    // The tag shows a display name. The database may hold the labels behind it
+    // (never renamed) or the display name itself (renamed earlier in this view),
+    // so try both; a row renamed by one is not matched again by the next.
+    const candidates = [...new Set([...storedLabelsFor(display), display])];
+    const labels = storedLabelsFor(display);
+    let updated = 0;
+    let canRemember = false;
+    let profileExists = false;
+    let failure: unknown = null;
+    for (const oldSpeaker of candidates) {
+      try {
+        const outcome: RenameOutcome = await invoke("rename_speaker_in_session", { sessionId, oldSpeaker, newSpeaker: name });
+        updated += outcome?.updated ?? 0;
+        canRemember ||= !!outcome?.can_remember;
+        profileExists ||= !!outcome?.profile_exists;
+      } catch (e) {
+        failure = e;
+        break;
+      }
     }
+    // Show whatever was renamed, even if a later call failed.
+    if (updated > 0) applyRename(display, labels, name);
+    if (failure) {
+      renameError = String(failure);
+      return;
+    }
+    if (updated === 0) {
+      renameError = `No lines from "${display}" were found in this recording`;
+      return;
+    }
+    cancelEdit();
+    rememberOffer = canRemember ? { speaker: name, exists: profileExists } : null;
+    loadVoiceSuggestions();
   }
 
-  function applyRename(from: string, to: string) {
-    // Transfer color so the tag keeps its colour after rename
-    if (speakerColorMap[from] && !speakerColorMap[to]) {
-      speakerColorMap[to] = speakerColorMap[from];
+  /** Labels of the loaded lines currently shown under `display`. */
+  function storedLabelsFor(display: string): string[] {
+    const labels = new Set<string>();
+    for (const u of utterances) {
+      if (u.speaker && getDisplaySpeaker(u.speaker) === display) labels.add(u.speaker);
     }
-    speakerOverrides[from] = to;
+    return [...labels];
+  }
+
+  function applyRename(display: string, labels: string[], to: string) {
+    // Transfer color so the tag keeps its colour after rename
+    if (speakerColorMap[display] && !speakerColorMap[to]) {
+      speakerColorMap[to] = speakerColorMap[display];
+    }
+    for (const label of labels) speakerOverrides[label] = to;
   }
 
   // ── Saved voices ───────────────────────────────────────────────────────────
@@ -249,11 +283,13 @@
     return () => { if (voiceLoadTimer) clearTimeout(voiceLoadTimer); };
   });
 
-  // A different recording starts with no pending prompt.
+  // A different recording starts with no pending prompt and no renames:
+  // its "Remote 1" is not the last recording's "Remote 1".
   $effect(() => {
     void sessionId;
     rememberOffer = null;
     voiceNote = "";
+    speakerOverrides = {};
   });
 
   function flashVoiceNote(text: string) {
@@ -267,7 +303,7 @@
     voiceBusy = true;
     try {
       const res: { name: string } = await invoke("confirm_voice_suggestion", { sessionId, speaker: s.speaker, profileId: s.profile_id });
-      applyRename(s.speaker, res?.name ?? s.name);
+      applyRename(s.speaker, [s.speaker], res?.name ?? s.name);
       flashVoiceNote(`Named ${res?.name ?? s.name}. Their saved voice learned from this meeting.`);
     } catch (e) {
       flashVoiceNote(String(e));
