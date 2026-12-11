@@ -81,6 +81,20 @@ pub fn clear_logs() {
     }
 }
 
+/// Log size that triggers rotation at launch.
+const MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Keeps one previous log (`<name>.1`) once the current one passes
+/// `MAX_LOG_BYTES`, so the log cannot grow without bound across launches.
+fn rotate_if_large(log_path: &std::path::Path) {
+    let too_big = std::fs::metadata(log_path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);
+    if too_big {
+        let mut old = log_path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(log_path, old);
+    }
+}
+
 /// Initialize the tracing subscriber with stderr + file + ring buffer layers.
 pub fn init_logging() {
     use tracing_subscriber::prelude::*;
@@ -90,13 +104,17 @@ pub fn init_logging() {
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    rotate_if_large(&log_path);
 
     let file_appender = tracing_appender::rolling::never(
         log_path.parent().unwrap_or(std::path::Path::new(".")),
         log_path.file_name().unwrap_or_default(),
     );
 
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // ONNX Runtime logs every arena allocation at info level through the
+    // `ort` target: ~150k lines a minute while transcribing.
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ort=warn"));
 
     tracing_subscriber::registry()
         .with(env_filter)

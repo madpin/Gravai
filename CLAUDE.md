@@ -24,6 +24,8 @@ make fmt              # Auto-format Rust code
 ```bash
 make bundle           # Build .app + .dmg
 make version V=1.2.3  # Set specific version (updates all 3 version files)
+make deploy           # Build, sign, install to /Applications; waits out a recording, then deletes target/ (KEEP_TARGET=1 keeps it)
+make slim             # Free disk: drop debug build, bundles, stray logs (keeps release cache and user data)
 make clean            # Remove build artifacts
 make clean-data       # Remove user data (~/.gravai/)
 ```

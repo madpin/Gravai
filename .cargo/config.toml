@@ -1,0 +1,4 @@
+[build]
+# Repairs proc-macro dylibs that Apple's ld (Xcode 27) leaves unloadable on
+# macOS 27.2. A no-op elsewhere. See scripts/rustc-wrapper.sh.
+rustc-wrapper = "scripts/rustc-wrapper.sh"

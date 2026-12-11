@@ -1,7 +1,7 @@
 # Gravai — Audio Capture & AI Meeting Intelligence
 # ================================================
 
-.PHONY: help dev build run release clean check check-verbose test lint fmt typecheck install setup reset version --force force deploy
+.PHONY: help dev build run release clean slim check check-verbose test lint fmt typecheck install setup reset version --force force deploy
 
 # Skip pre-flight `make check` when: FORCE=1, or extra goal `force` / `--force` (GNU Make: `make version --force`; Apple make: `make version force`)
 VERSION_SKIP_CHECK := $(if $(FORCE),1,$(filter --force force,$(MAKECMDGOALS)))
@@ -73,7 +73,7 @@ sign: ## Sign the built .app with cert-based requirements so TCC permissions per
 		echo "❌ No .app found — run make bundle-app first"; \
 	fi
 
-deploy: ## Build, sign, and install Gravai.app into /Applications (then launch it). Override parallelism with JOBS=N. Logs to /tmp/gravai-deploy-*.log.
+deploy: ## Build, sign, install into /Applications and launch; waits for a recording to end, then deletes target/ (KEEP_TARGET=1 keeps it). JOBS=N for parallelism.
 	@JOBS=$(if $(JOBS),$(JOBS),4) ./scripts/deploy.sh
 
 # ── Quality ──────────────────────────────────────────────────
@@ -154,6 +154,12 @@ setup: install ## Full setup (install deps + check build)
 clean: ## Remove all build artifacts
 	cargo clean
 	rm -rf dist node_modules/.vite
+
+slim: ## Free disk without touching user data: debug build, bundles, stray logs (keeps the release cache)
+	cargo clean --profile dev
+	rm -rf target/release/bundle target/flycheck* dist node_modules/.vite
+	rm -f /tmp/gravai-deploy-*.log
+	@du -sh target 2>/dev/null || true
 
 clean-data: ## Remove Gravai user data (~/.gravai/ and ~/.gravai-dev/)
 	rm -rf ~/.gravai ~/.gravai-dev

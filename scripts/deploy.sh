@@ -37,12 +37,9 @@ if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Develope
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 export CARGO_BUILD_JOBS="$JOBS"
-if command -v clang >/dev/null 2>&1; then
-  CLANG_RT_DIR="$(clang -print-resource-dir 2>/dev/null)/lib/darwin"
-  if [ -f "$CLANG_RT_DIR/libclang_rt.osx.a" ]; then
-    export LIBRARY_PATH="$CLANG_RT_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
-  fi
-fi
+# clang links its own runtime; no LIBRARY_PATH needed. Proc-macros that
+# Apple's ld leaves unloadable are repaired by scripts/rustc-wrapper.sh.
+unset LIBRARY_PATH
 # Force unbuffered Rust output so partial logs survive a SIGKILL
 export CARGO_TERM_PROGRESS_WHEN=never
 export RUST_LOG_STYLE=never
@@ -101,12 +98,8 @@ say "🔎 Sanity check: which/version of pnpm, node, cargo"
   cargo --version 2>&1
 } | tee -a "$LOGFILE"
 
-# 1. Quit any running Gravai (frees RAM)
-say "🛑 Quitting any running Gravai instance…"
-osascript -e 'tell application "Gravai" to quit' >/dev/null 2>&1 || true
-pkill -x "Gravai"     >/dev/null 2>&1 || true
-pkill -x "gravai-app" >/dev/null 2>&1 || true
-sleep 1
+# 1. Gravai keeps running during the build: quitting it here would cut off a
+#    recording for the whole build. It is quit just before the install (step 5).
 
 # 2. Build the Tauri bundle.
 #    Detach into its own session so a parent task supervisor (e.g. Zed)
@@ -140,7 +133,29 @@ if [ -z "$APP" ]; then
 fi
 say "📦 Built bundle: $APP"
 
-# 5. Install to /Applications
+# 5. Quit Gravai, but never in the middle of a recording. A recording writes
+#    its WAV tracks continuously, so a track touched in the last 15 s means one
+#    is running. Wait for it to end unless FORCE_QUIT=1.
+recording_active() {
+  pgrep -x gravai-app >/dev/null 2>&1 || return 1
+  # A track still being written, or the post-recording compaction in progress.
+  [ -n "$(find "$HOME/.gravai/sessions" "$HOME/.gravai-dev/sessions" \
+          \( -name '*.wav' -mtime -15s \) -o -name 'playback.building.*' 2>/dev/null | head -1)" ]
+}
+if [ -z "${FORCE_QUIT:-}" ] && recording_active; then
+  say "⏸  Gravai is recording or saving a recording — waiting for it to stop before installing (FORCE_QUIT=1 skips this)…"
+  while recording_active; do sleep 20; done
+fi
+say "🛑 Quitting any running Gravai instance…"
+osascript -e 'tell application "Gravai" to quit' >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  pgrep -x gravai-app >/dev/null 2>&1 || break
+  sleep 1
+done
+pkill -x "gravai-app" >/dev/null 2>&1 || true
+sleep 1
+
+# 6. Install to /Applications
 if [ -d "$DEST" ]; then
   say "🗑  Removing existing $DEST"
   if ! rm -rf "$DEST"; then
@@ -159,8 +174,18 @@ xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 say "🚀 Launching Gravai…"
 open "$DEST"
 
+# 7. Leave nothing behind. The installed copy is the only one kept; the
+#    build cache (~11 GB) goes too unless KEEP_TARGET=1, at the cost of a full
+#    rebuild next time. The log is only kept when the deploy fails.
+say "🧹 Cleaning build output…"
+rm -rf target/release/bundle
+if [ -z "${KEEP_TARGET:-}" ]; then
+  cargo clean >/dev/null 2>&1 || rm -rf target
+  rm -rf dist
+fi
+
 VERSION="$(grep '^version' Cargo.toml | head -1 | perl -pe 's/version = "(.*)"/$1/; chomp')"
 c_green "✅ Deployed Gravai v${VERSION} → /Applications/Gravai.app"
-c_blue   "   log: $LOGFILE"
 trap - EXIT
+rm -f "$LOGFILE"
 exit 0
