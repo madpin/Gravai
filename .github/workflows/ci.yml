@@ -108,7 +108,9 @@ jobs:
           shared-key: "release"
 
       - name: Build Tauri app
-        run: pnpm tauri build
+        # tauri.conf.json names a keychain certificate that only release.yml
+        # imports; PR builds sign ad-hoc instead.
+        run: pnpm tauri build --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
         env:
           # Secrets are not available for PRs from forks; build will succeed without signing.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
