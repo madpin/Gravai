@@ -47,3 +47,8 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
+
+# Builds the WKWebViewConfiguration for Gravai's windows (see webview_config.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-web-kit = { version = "0.3", features = ["WKWebViewConfiguration", "WKPreferences"] }
