@@ -100,3 +100,12 @@ futures-util = "0.3"
 # 0.9.5 is not published to crates.io (latest there is 0.8.1). The git tag
 # adds Qwen3.5 / Qwen3.6 GGUF (`qwen35`) and Gemma 4 GGUF.
 mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", tag = "v0.9.5", default-features = false, features = ["metal", "accelerate"] }
+
+# Keep target/ small: full debug info is most of a dev build's size.
+# Gravai's own crates keep line tables (readable panics and backtraces);
+# dependencies get none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

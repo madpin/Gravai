@@ -61,7 +61,7 @@ pub enum GravaiError {
 - Serializable — Tauri commands return `Result<T, String>` via `.to_string()`
 
 ### Other Modules
-- `logging.rs` — Init at startup; ring buffer for recent logs queryable via `get_recent_logs()`
+- `logging.rs` — Init at startup; ring buffer for recent logs queryable via `get_recent_logs()`. Default filter `info,ort=warn` (ONNX Runtime is very chatty at info); `~/.gravai/gravai.log` rotates to `gravai.log.1` at launch once it passes 50 MB
 - `perf.rs` — CPU/memory performance monitoring
 - `preflight.rs` — Permission health checks (microphone, screen recording, calendar)
 
