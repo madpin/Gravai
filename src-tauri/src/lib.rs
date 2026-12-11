@@ -3,6 +3,9 @@
 mod captions;
 mod commands;
 mod shortcuts;
+mod ui_ready;
+#[cfg(target_os = "macos")]
+mod webview_config;
 
 use gravai_config::load_config;
 use gravai_core::{AppState, GravaiEvent};
@@ -234,10 +237,17 @@ pub fn run() {
     // First launch after setups: turn presets and profiles into setups.
     let _ = gravai_config::setups::SetupStore::load(&config);
 
-    // Run preflight checks in background
+    // Preflight checks touch Core Audio, so they wait for the page to draw
+    // (see `ui_ready`). The page runs them itself when it draws; this pass
+    // only covers a window that never loads.
     let preflight_config = config.clone();
-    std::thread::spawn(move || {
-        gravai_core::preflight::run_preflight_checks(&preflight_config);
+    tauri::async_runtime::spawn(async move {
+        if !ui_ready::wait().await {
+            let _ = tokio::task::spawn_blocking(move || {
+                gravai_core::preflight::run_preflight_checks(&preflight_config);
+            })
+            .await;
+        }
     });
 
     // Ensure data directories exist
@@ -274,6 +284,8 @@ pub fn run() {
         let meeting_state = app_state.clone();
         let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         tauri::async_runtime::spawn(async move {
+            // Its microphone scan uses Core Audio: let the page draw first.
+            ui_ready::wait().await;
             gravai_meeting::detector::run_detection_loop(
                 move || {
                     let meeting_state = meeting_state.clone();
@@ -329,6 +341,25 @@ pub fn run() {
         .plugin(shortcuts::plugin())
         .manage(app_state)
         .setup(move |app| {
+            // The main window has `create: false` in tauri.conf.json so it can
+            // be built here with Gravai's WebKit settings (webview_config.rs).
+            {
+                let window_config = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|w| w.label == "main")
+                    .cloned()
+                    .ok_or("tauri.conf.json has no \"main\" window")?;
+                let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
+                #[cfg(target_os = "macos")]
+                let builder = match webview_config::gravai_configuration() {
+                    Some(config) => builder.with_webview_configuration(config),
+                    None => builder,
+                };
+                builder.build()?;
+            }
             if let Err(e) = shortcuts::register(
                 app.handle(),
                 &gravai_config::shortcuts::ShortcutStore::load(),
@@ -1042,5 +1073,32 @@ pub fn run() {
                     let _ = win.set_focus();
                 }
             }
+            // Every way of quitting (Cmd-Q, Dock, tray, logout) ends here,
+            // just before the process exits.
+            if let tauri::RunEvent::Exit = _event {
+                finish_recording_on_quit(_app);
+            }
         });
+}
+
+/// Stops a running recording so quitting does not leave it unfinished:
+/// capture ends, the audio files are finalized and the session is marked
+/// stopped. Capped so a stuck capture cannot hold the quit forever.
+fn finish_recording_on_quit(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let state = state.inner().clone();
+    tauri::async_runtime::block_on(async move {
+        if !commands::is_recording(&state).await {
+            return;
+        }
+        tracing::info!("Quitting during a recording: stopping it first");
+        let stop = commands::stop_active_session(&state, false);
+        match tokio::time::timeout(std::time::Duration::from_secs(10), stop).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!("Could not stop the recording on quit: {error}"),
+            Err(_) => tracing::warn!("Stopping the recording on quit took over 10 s; exiting"),
+        }
+    });
 }

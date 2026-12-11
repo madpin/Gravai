@@ -137,6 +137,10 @@ A secondary consumer of `VolumeLevel` events in `lib.rs`:
 
 Other window events emitted directly (not via `GravaiEvent`): `gravai:config-changed` (live config written by an apply), `gravai:shortcut` (global shortcut action id, from `src-tauri/src/shortcuts.rs`).
 
+App run-loop events (`.run(|app, event|)` at the end of `lib.rs`): `RunEvent::Reopen` re-shows a hidden main window; `RunEvent::Exit` (every quit path) calls `finish_recording_on_quit`, which stops an active recording cleanly before the process exits.
+
+Windows: the main window has `create: false` in `tauri.conf.json` and is built in `setup` with `webview_config::gravai_configuration()` (WebKit capture paths off; drawing must stay in the GPU process. Startup Core Audio work — the preflight pass and the meeting detector — waits on `ui_ready::wait()`, which `get_health_report` opens when the page has drawn, so it doesn't stall the GPU process's own Core Audio query — see `src-tauri/src/webview_config.rs`). The captions window uses the same configuration.
+
 ---
 
 Now answer the user's question about the Gravai event system: $ARGUMENTS

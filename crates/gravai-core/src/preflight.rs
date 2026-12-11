@@ -179,23 +179,25 @@ fn check_screen_recording_permission() -> HealthCheck {
 }
 
 fn check_audio_devices() -> HealthCheck {
-    use cpal::traits::HostTrait;
+    use cpal::traits::{DeviceTrait, HostTrait};
 
-    let host = cpal::default_host();
-    let device_count = host.input_devices().map(|d| d.count()).unwrap_or(0);
-
-    if device_count == 0 {
-        HealthCheck {
+    // Ask only for the default input. `input_devices()` opens an AudioUnit on
+    // every device to test for input, which takes seconds per call when
+    // coreaudiod is busy at launch and holds up the first screen.
+    match cpal::default_host().default_input_device() {
+        Some(device) => HealthCheck {
+            name: "audio_devices".into(),
+            status: "ok".into(),
+            message: match device.name() {
+                Ok(name) => format!("Default input: {name}"),
+                Err(_) => "Default input device available".into(),
+            },
+        },
+        None => HealthCheck {
             name: "audio_devices".into(),
             status: "error".into(),
             message: "No audio input devices found".into(),
-        }
-    } else {
-        HealthCheck {
-            name: "audio_devices".into(),
-            status: "ok".into(),
-            message: format!("{device_count} input device(s) found"),
-        }
+        },
     }
 }
 

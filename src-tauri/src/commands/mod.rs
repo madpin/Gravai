@@ -117,8 +117,13 @@ pub async fn get_recent_logs() -> Result<Vec<String>, String> {
 pub async fn get_health_report(
     state: State<'_, Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
-    let config = state.config.read().await;
-    let report = gravai_core::preflight::run_preflight_checks(&config);
+    // The page asks for this as soon as it has drawn.
+    crate::ui_ready::mark();
+    let config = state.config.read().await.clone();
+    let report =
+        tokio::task::spawn_blocking(move || gravai_core::preflight::run_preflight_checks(&config))
+            .await
+            .map_err(|e| e.to_string())?;
     serde_json::to_value(&report).map_err(|e| e.to_string())
 }
 

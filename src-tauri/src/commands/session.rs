@@ -1089,6 +1089,26 @@ pub async fn resume_session(state: State<'_, Arc<AppState>>) -> Result<serde_jso
 /// Stop the active recording session.
 #[tauri::command]
 pub async fn stop_session(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    stop_active_session(state.inner(), true).await
+}
+
+/// True while a recording is running (not paused-and-stopped, not idle).
+pub(crate) async fn is_recording(state: &Arc<AppState>) -> bool {
+    state
+        .session
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|s| s.is_active())
+}
+
+/// Stops the active session: ends capture, finalizes the audio files and
+/// marks it stopped. `compact` re-encodes the audio afterwards in the
+/// background; quitting skips it because the process is about to end.
+pub(crate) async fn stop_active_session(
+    state: &Arc<AppState>,
+    compact: bool,
+) -> Result<serde_json::Value, String> {
     let _lifecycle_guard = SessionStartGuard::try_acquire()
         .ok_or("A session is starting or stopping; please try again shortly")?;
     let session = {
@@ -1130,7 +1150,7 @@ pub async fn stop_session(state: State<'_, Arc<AppState>>) -> Result<serde_json:
     wait_for_capture_release().await;
 
     let rec_cfg = &session.config.audio.recording;
-    if rec_cfg.enabled && rec_cfg.auto_compress {
+    if compact && rec_cfg.enabled && rec_cfg.auto_compress {
         let dir = session.recording_dir.clone();
         let sid = session.id.clone();
         let bitrate = rec_cfg.aac_bitrate_kbps;

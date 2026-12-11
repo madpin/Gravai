@@ -654,13 +654,28 @@ pub async fn run_detection_loop<F, Fut>(
             info!("Meeting detection scanning");
             was_enabled = true;
         }
-        let (new_meetings, ended) = detector.poll();
-        for meeting in new_meetings {
-            let window_title = if meeting.app_name == "Zoom" {
-                get_zoom_window_title()
-            } else {
-                None
-            };
+        // `ps`, `lsof`, Core Audio and `osascript` all block: keep them off
+        // the async workers that serve the UI.
+        let polled = tokio::task::spawn_blocking(move || {
+            let (new_meetings, ended) = detector.poll();
+            let titled: Vec<_> = new_meetings
+                .into_iter()
+                .map(|meeting| {
+                    let title = (meeting.app_name == "Zoom")
+                        .then(get_zoom_window_title)
+                        .flatten();
+                    (meeting, title)
+                })
+                .collect();
+            (detector, titled, ended)
+        })
+        .await;
+        let Ok((returned, new_meetings, ended)) = polled else {
+            tracing::warn!("Meeting detection poll panicked; stopping");
+            break;
+        };
+        detector = returned;
+        for (meeting, window_title) in new_meetings {
             event_bus.publish(gravai_core::GravaiEvent::MeetingDetected {
                 app_name: meeting.app_name,
                 window_title,

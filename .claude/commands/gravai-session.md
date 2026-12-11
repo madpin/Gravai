@@ -44,6 +44,7 @@ Idle(0) ──start──→ Recording(1) ──pause──→ Paused(2)
 13. Return session info to frontend
 
 ## `stop_session()`
+Thin command over `stop_active_session(state, compact)` (also used on quit; see below).
 1. Signal CPAL thread to stop via `CAPTURE_STOP` AtomicBool
 2. `finalize()` all `TrackWriter` instances (writes WAV header with correct sample count)
 3. Abort all stored background task `JoinHandle`s
@@ -51,6 +52,10 @@ Idle(0) ──start──→ Recording(1) ──pause──→ Paused(2)
 5. Update DB: `ended_at`, `duration_seconds`, `state = "stopped"`
 6. Publish `SessionStateChanged { state: Stopped }`
 7. Return final session info
+
+With `compact = true` (the command) the WAVs are re-encoded to `playback.m4a` in the background afterwards.
+
+**Quitting while recording:** every quit path (Cmd-Q, Dock, tray, logout) reaches `RunEvent::Exit` in `lib.rs`, where `finish_recording_on_quit` runs `stop_active_session(state, false)` with a 10 s cap, so the session ends `stopped` with finalized WAVs (compaction skipped) instead of showing up in recovery.
 
 ## `pause_session()` / `resume_session()`
 - Atomic state update only: `Recording ↔ Paused`

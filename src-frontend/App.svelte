@@ -42,8 +42,8 @@
       // Recordings Gravai closed on without stopping: offer to repair them.
       scanIncomplete().then((found) => { if (found.length) recoveryOpen.set(true); });
     }
-    try {
-      const report: any = await invoke("get_health_report");
+    // Not awaited: the listeners below must be up before early backend events.
+    invoke("get_health_report").then((report: any) => {
       healthStatus.set(report.overall);
       for (const check of report.checks ?? []) {
         if (check.name === "microphone_permission" && check.status === "error") {
@@ -70,7 +70,7 @@
           });
         }
       }
-    } catch (_) {}
+    }).catch(() => {});
     unlistenNavigate = await listen("gravai:navigate", (e: any) => {
       if (e.payload) navigate(e.payload);
     });

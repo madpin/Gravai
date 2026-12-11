@@ -42,20 +42,28 @@ fn sync_window(app: &tauri::AppHandle) -> Result<(), String> {
     }
     let window = match app.get_webview_window("captions") {
         Some(w) => w,
-        None => tauri::WebviewWindowBuilder::new(
-            app,
-            "captions",
-            tauri::WebviewUrl::App("index.html?captions=1".into()),
-        )
-        .transparent(true)
-        .title("Gravai captions")
-        .decorations(false)
-        .resizable(false)
-        .visible(false)
-        .focused(false)
-        .skip_taskbar(true)
-        .build()
-        .map_err(|e| e.to_string())?,
+        None => {
+            let builder = tauri::WebviewWindowBuilder::new(
+                app,
+                "captions",
+                tauri::WebviewUrl::App("index.html?captions=1".into()),
+            )
+            .transparent(true)
+            .title("Gravai captions")
+            .decorations(false)
+            .resizable(false)
+            .visible(false)
+            .focused(false)
+            .skip_taskbar(true);
+            // Same WebKit settings as the main window. Off the main thread
+            // (a settings change from a command) WebKit's defaults are used.
+            #[cfg(target_os = "macos")]
+            let builder = match crate::webview_config::gravai_configuration() {
+                Some(config) => builder.with_webview_configuration(config),
+                None => builder,
+            };
+            builder.build().map_err(|e| e.to_string())?
+        }
     };
     window
         .set_always_on_top(c.always_on_top)
