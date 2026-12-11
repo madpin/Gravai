@@ -10,8 +10,8 @@ description = "SQLite storage: sessions, utterances, FTS5 search, migrations"
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
-dirs = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
