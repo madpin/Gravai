@@ -4,7 +4,7 @@
   import { getUtteranceOffsetMs } from "../lib/transcript";
   import Icon from "./Icon.svelte";
 
-  let { utterances = [], drafts = [], autoScroll = true, reviewMode = false, followPlayhead = false, showEmotions = true, sessionId = null, bookmarks = [], sessionStartedAt = "", currentTimeMs = -1, onUtteranceClick, onBookmarkClick }: { utterances: any[]; drafts?: { source: string; confirmed: string; pending: string }[]; autoScroll?: boolean; reviewMode?: boolean; followPlayhead?: boolean; showEmotions?: boolean; sessionId?: string | null; bookmarks?: any[]; sessionStartedAt?: string; currentTimeMs?: number; onUtteranceClick?: (startMs: number) => void; onBookmarkClick?: (offsetMs: number) => void } = $props();
+  let { utterances = [], drafts = [], autoScroll = true, reviewMode = false, followPlayhead = false, showEmotions = true, sessionId = null, bookmarks = [], sessionStartedAt = "", currentTimeMs = -1, onUtteranceClick, onBookmarkClick, onSpeakersRenamed }: { utterances: any[]; drafts?: { source: string; confirmed: string; pending: string }[]; autoScroll?: boolean; reviewMode?: boolean; followPlayhead?: boolean; showEmotions?: boolean; sessionId?: string | null; bookmarks?: any[]; sessionStartedAt?: string; currentTimeMs?: number; onUtteranceClick?: (startMs: number) => void; onBookmarkClick?: (offsetMs: number) => void; onSpeakersRenamed?: (labels: string[], to: string) => void } = $props();
 
   // Base time = session start (for aligning bookmark offsets with utterance timestamps)
   let baseTimeMs = $derived(
@@ -242,6 +242,8 @@
       speakerColorMap[to] = speakerColorMap[display];
     }
     for (const label of labels) speakerOverrides[label] = to;
+    // The overrides die with this view. Let the owner of the lines persist the new name.
+    onSpeakersRenamed?.(labels, to);
   }
 
   // ── Saved voices ───────────────────────────────────────────────────────────

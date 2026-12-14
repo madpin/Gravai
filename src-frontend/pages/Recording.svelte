@@ -949,7 +949,7 @@
       </button>
     </div>
     <div class="transcript-panel-body">
-      <TranscriptView utterances={$liveUtterances} {drafts} autoScroll={$autoScrollEnabled} {showEmotions} sessionId={$currentSessionId ?? $lastSessionIdStore} sessionStartedAt={$sessionStartTime ? new Date($sessionStartTime).toISOString() : ""} />
+      <TranscriptView onSpeakersRenamed={(labels, to) => liveUtterances.update(list => list.map(u => labels.includes(u.speaker) ? { ...u, speaker: to } : u))} utterances={$liveUtterances} {drafts} autoScroll={$autoScrollEnabled} {showEmotions} sessionId={$currentSessionId ?? $lastSessionIdStore} sessionStartedAt={$sessionStartTime ? new Date($sessionStartTime).toISOString() : ""} />
     </div>
   </div>
 </div>
