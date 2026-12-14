@@ -142,6 +142,7 @@ pub async fn run_pipeline(input: PipelineInput) {
         .is_some_and(|engine| engine.streams_live_text());
     let mut preview: Option<RunningPreview> = None;
     let mut last_preview_samples: usize = 0;
+    let preview_line = Arc::new(std::sync::Mutex::new(String::new()));
 
     let sr = pipeline_config.sample_rate;
     let pause_samples =
@@ -216,6 +217,7 @@ pub async fn run_pipeline(input: PipelineInput) {
                     &speech_buffer,
                     &transcriber,
                     &on_preview,
+                    &preview_line,
                 )
                 .await;
             }
@@ -358,17 +360,37 @@ fn spawn_preview(
     engine: Arc<dyn gravai_transcription::TranscriptionProvider>,
     audio: Vec<f32>,
     on_preview: OnPreview,
+    line: Arc<std::sync::Mutex<String>>,
 ) -> RunningPreview {
     let samples = audio.len();
     let windowed = samples > PREVIEW_WINDOW_SAMPLES;
     let task = tokio::task::spawn_blocking(move || {
         let mut shown = String::new();
         let tail = &audio[samples.saturating_sub(PREVIEW_WINDOW_SAMPLES)..];
-        let result = engine.transcribe_live(tail, &mut |text| {
-            if text != shown {
-                shown = text.to_string();
-                on_preview(text);
+        // Fold what this pass heard into the whole line and show that.
+        let mut show = |text: &str, last: bool| {
+            let mut line = line.lock().unwrap_or_else(|e| e.into_inner());
+            let next = if windowed {
+                match merge_live(&line, text) {
+                    Some(merged) => merged,
+                    None if last && !text.trim().is_empty() => {
+                        format!("{} {}", line.trim(), text.trim())
+                            .trim()
+                            .to_string()
+                    }
+                    None => return,
+                }
+            } else {
+                text.trim().to_string()
+            };
+            *line = next.clone();
+            if next != shown {
+                shown = next.clone();
+                on_preview(&next);
             }
+        };
+        let result = engine.transcribe_live(tail, &mut |text| {
+            show(text, false);
         });
         match result {
             Ok(segments) => {
@@ -378,8 +400,8 @@ fn spawn_preview(
                     .collect::<Vec<_>>()
                     .join(" ");
                 let text = text.trim().to_string();
-                if !text.is_empty() && text != shown {
-                    on_preview(&text);
+                if !text.is_empty() {
+                    show(&text, true);
                 }
                 Ok(text)
             }
@@ -396,12 +418,58 @@ fn spawn_preview(
     }
 }
 
+fn live_word(word: &str) -> String {
+    word.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Join text heard from the newest audio onto the line already shown, by finding
+/// where the shown line's ending reappears. `None` when they share nothing yet.
+fn merge_live(shown: &str, heard: &str) -> Option<String> {
+    let shown_words: Vec<&str> = shown.split_whitespace().collect();
+    let heard_words: Vec<&str> = heard.split_whitespace().collect();
+    if shown_words.is_empty() {
+        return (!heard_words.is_empty()).then(|| heard_words.join(" "));
+    }
+    if heard_words.is_empty() {
+        return None;
+    }
+    let shown_norm: Vec<String> = shown_words.iter().map(|w| live_word(w)).collect();
+    let heard_norm: Vec<String> = heard_words.iter().map(|w| live_word(w)).collect();
+    // The last words of the line may have been reworded, so also try without them.
+    for dropped in 0..=2usize {
+        let Some(end) = shown_words.len().checked_sub(dropped) else {
+            break;
+        };
+        for run in (1..=end.min(10)).rev() {
+            let lone_short = run == 1 && shown_norm[end - 1].len() < 5;
+            if run == 1 && lone_short || shown_norm[end - run..end].iter().any(String::is_empty) {
+                continue;
+            }
+            let needle = &shown_norm[end - run..end];
+            let Some(at) = heard_norm.windows(run).position(|w| w == needle) else {
+                continue;
+            };
+            let mut merged: Vec<&str> = shown_words[..end].to_vec();
+            merged.extend_from_slice(&heard_words[at + run..]);
+            if merged.len() < shown_words.len() {
+                return Some(shown_words.join(" "));
+            }
+            return Some(merged.join(" "));
+        }
+    }
+    None
+}
+
 async fn maybe_start_preview(
     preview: &mut Option<RunningPreview>,
     last_preview_samples: &mut usize,
     speech: &[f32],
     transcriber: &Option<Arc<dyn gravai_transcription::TranscriptionProvider>>,
     on_preview: &Option<OnPreview>,
+    line: &Arc<std::sync::Mutex<String>>,
 ) {
     if let Some(job) = preview.as_mut() {
         if job.task.is_finished() {
@@ -424,7 +492,15 @@ async fn maybe_start_preview(
     {
         return;
     }
-    *preview = Some(spawn_preview(engine, speech.to_vec(), on_preview));
+    if *last_preview_samples == 0 {
+        line.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    *preview = Some(spawn_preview(
+        engine,
+        speech.to_vec(),
+        on_preview,
+        Arc::clone(line),
+    ));
 }
 
 fn preview_matches(buffer_len: usize, covered: usize) -> bool {
@@ -945,6 +1021,22 @@ mod tests {
         assert!((commit_pause_seconds(0.5, false) - 0.5).abs() < 0.01);
         assert!((line_limit_seconds(12.0, true) - 30.0).abs() < 0.01);
         assert!((line_limit_seconds(12.0, false) - 12.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn newest_words_join_the_line_on_their_overlap() {
+        let shown = "I think you have made the point";
+        let heard = "you have made the point the harsh truth";
+        assert_eq!(
+            merge_live(shown, heard).as_deref(),
+            Some("I think you have made the point the harsh truth")
+        );
+        // Rewording of the last word still lines up on the words before it.
+        assert_eq!(
+            merge_live("the harsh Bri", "the harsh Brian is sixty").as_deref(),
+            Some("the harsh Brian is sixty")
+        );
+        assert_eq!(merge_live("alpha beta gamma", "nothing shared here"), None);
     }
 
     #[test]
