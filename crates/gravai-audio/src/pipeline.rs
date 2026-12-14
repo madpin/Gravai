@@ -36,6 +36,9 @@ pub type OnPreview = Arc<dyn Fn(&str) + Send + Sync>;
 const PREVIEW_MIN_SAMPLES: usize = 6_400;
 /// Wait for this much new audio before transcribing the buffer again.
 const PREVIEW_STEP_SAMPLES: usize = 8_000;
+/// A preview only listens to this much of the newest speech, so a long line
+/// keeps updating instead of re-reading everything from its start each time.
+const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 8;
 /// A finished preview can stand in for the final pass when the buffer barely grew.
 const PREVIEW_REUSE_SLACK: usize = 4_800;
 /// Trial: Cohere waits at least this long before saving a line. Revert the
@@ -347,6 +350,8 @@ fn utterance_window_ms(
 struct RunningPreview {
     task: tokio::task::JoinHandle<Result<String, ()>>,
     samples: usize,
+    /// The preview heard only the end of the buffer, so it can't be the final text.
+    windowed: bool,
 }
 
 fn spawn_preview(
@@ -355,9 +360,11 @@ fn spawn_preview(
     on_preview: OnPreview,
 ) -> RunningPreview {
     let samples = audio.len();
+    let windowed = samples > PREVIEW_WINDOW_SAMPLES;
     let task = tokio::task::spawn_blocking(move || {
         let mut shown = String::new();
-        let result = engine.transcribe_live(&audio, &mut |text| {
+        let tail = &audio[samples.saturating_sub(PREVIEW_WINDOW_SAMPLES)..];
+        let result = engine.transcribe_live(tail, &mut |text| {
             if text != shown {
                 shown = text.to_string();
                 on_preview(text);
@@ -382,7 +389,11 @@ fn spawn_preview(
             }
         }
     });
-    RunningPreview { task, samples }
+    RunningPreview {
+        task,
+        samples,
+        windowed,
+    }
 }
 
 async fn maybe_start_preview(
@@ -426,11 +437,12 @@ async fn reusable_preview(
 ) -> Option<String> {
     let job = preview.take()?;
     let samples = job.samples;
+    let windowed = job.windowed;
     let text = match job.task.await {
         Ok(Ok(text)) => text,
         _ => return None,
     };
-    if text.is_empty() || !preview_matches(buffer_len, samples) {
+    if windowed || text.is_empty() || !preview_matches(buffer_len, samples) {
         None
     } else {
         Some(text)
