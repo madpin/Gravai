@@ -162,7 +162,10 @@ pub async fn run_pipeline(input: PipelineInput) {
     let mut speech_start_sample: usize = 0;
     let mut speech_end_sample: usize = 0;
 
-    info!("Transcription pipeline started for source: {source}");
+    info!(
+        "Transcription pipeline started for source: {source} (live text {live_text}, previews {})",
+        on_preview.is_some()
+    );
 
     while active.load(std::sync::atomic::Ordering::Relaxed) {
         let chunk = tokio::select! {
@@ -365,6 +368,13 @@ fn spawn_preview(
     let samples = audio.len();
     let windowed = samples > PREVIEW_WINDOW_SAMPLES;
     let task = tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        debug!(
+            "Preview pass starting: line {:.1}s, windowed {windowed}",
+            samples as f32 / 16_000.0
+        );
+        let mut first_ms: Option<u128> = None;
+        let mut partials = 0usize;
         let mut shown = String::new();
         let tail = &audio[samples.saturating_sub(PREVIEW_WINDOW_SAMPLES)..];
         // Fold what this pass heard into the whole line and show that.
@@ -381,7 +391,13 @@ fn spawn_preview(
                     None => return,
                 }
             } else {
-                text.trim().to_string()
+                let text = text.trim();
+                // A fresh pass starts again from the first words. Wait until it
+                // has caught up with what is showing instead of cutting it short.
+                if !last && text.split_whitespace().count() < line.split_whitespace().count() {
+                    return;
+                }
+                text.to_string()
             };
             *line = next.clone();
             if next != shown {
@@ -390,8 +406,18 @@ fn spawn_preview(
             }
         };
         let result = engine.transcribe_live(tail, &mut |text| {
+            partials += 1;
+            first_ms.get_or_insert(started.elapsed().as_millis());
             show(text, false);
         });
+        debug!(
+            "Preview pass: line {:.1}s, heard {:.1}s, first text after {:?} ms, {} partials, done in {} ms",
+            samples as f32 / 16_000.0,
+            tail.len() as f32 / 16_000.0,
+            first_ms,
+            partials,
+            started.elapsed().as_millis()
+        );
         match result {
             Ok(segments) => {
                 let text = segments
@@ -474,7 +500,9 @@ async fn maybe_start_preview(
     if let Some(job) = preview.as_mut() {
         if job.task.is_finished() {
             let job = preview.take().expect("preview just checked");
-            let _ = job.task.await;
+            if let Err(error) = job.task.await {
+                tracing::warn!("Preview pass crashed: {error}");
+            }
             *last_preview_samples = job.samples;
         }
     }
@@ -1055,5 +1083,104 @@ mod tests {
         assert_eq!(lines[0].speaker.as_deref(), Some("Remote 1"));
         assert_eq!(lines[0].start_offset_ms, 0);
         assert_eq!(lines[0].end_offset_ms, 1_600);
+    }
+
+    struct AlwaysSpeech;
+    impl VadProvider for AlwaysSpeech {
+        fn is_speech(&mut self, audio: &[f32]) -> bool {
+            audio.first().is_some_and(|v| *v != 0.0)
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &str {
+            "test"
+        }
+    }
+
+    /// Streams one word per 20 ms, like an engine that decodes token by token.
+    struct Talker;
+    impl gravai_transcription::TranscriptionProvider for Talker {
+        fn transcribe(
+            &self,
+            audio: &[f32],
+        ) -> Result<Vec<gravai_transcription::TranscriptionSegment>, gravai_core::GravaiError>
+        {
+            self.transcribe_live(audio, &mut |_| {})
+        }
+        fn streams_live_text(&self) -> bool {
+            true
+        }
+        fn transcribe_live(
+            &self,
+            audio: &[f32],
+            on_partial: &mut dyn FnMut(&str),
+        ) -> Result<Vec<gravai_transcription::TranscriptionSegment>, gravai_core::GravaiError>
+        {
+            // One word per half second of audio, as the real model would hear it.
+            let words = audio.len() / 8_000;
+            let mut text = String::new();
+            for n in 0..words {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&format!("w{n}"));
+                on_partial(&text);
+            }
+            Ok(vec![gravai_transcription::TranscriptionSegment {
+                start_ms: 0,
+                end_ms: 1,
+                text,
+                confidence: 0.0,
+                language: None,
+            }])
+        }
+        fn name(&self) -> &str {
+            "talker"
+        }
+    }
+
+    #[tokio::test]
+    async fn long_speech_shows_text_while_it_is_still_going() {
+        let (tx, rx) = mpsc::channel(64);
+        let previews = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = previews.clone();
+        let input = PipelineInput {
+            rx,
+            source: "system_audio".into(),
+            vad: Box::new(AlwaysSpeech),
+            transcriber: Some(Arc::new(Talker)),
+            echo_suppressor: Arc::new(tokio::sync::Mutex::new(EchoSuppressor::new(0.9))),
+            echo_enabled: false,
+            diarizer: None,
+            embedder: None,
+            config: PipelineConfig {
+                pause_seconds: 1.0,
+                min_utterance_seconds: 0.3,
+                max_utterance_seconds: 60.0,
+                sample_rate: 16_000,
+                max_speakers: 2,
+            },
+            on_utterance: Arc::new(|_| {}),
+            on_preview: Some(Arc::new(move |text: &str| {
+                seen.lock().unwrap().push(text.to_string());
+            })),
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let run = tokio::spawn(run_pipeline(input));
+        // 20 s of speech, in 0.1 s chunks, paced like live audio at 10x speed.
+        for _ in 0..200 {
+            tx.send(vec![0.1; 1_600]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let during = previews.lock().unwrap().clone();
+        drop(tx);
+        let _ = run.await;
+        eprintln!("previews while speaking: {}", during.len());
+        for text in during.iter().step_by(during.len().max(10) / 10) {
+            eprintln!("  {} words", text.split_whitespace().count());
+        }
+        assert!(during.len() > 5, "only {} previews", during.len());
+        let longest = during.iter().map(|t| t.split_whitespace().count()).max();
+        assert!(longest.unwrap_or(0) > 10, "longest preview {longest:?}");
     }
 }

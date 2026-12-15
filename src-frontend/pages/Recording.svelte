@@ -507,10 +507,9 @@
         stableDraft = stable;
         return;
       }
-      const previous = draftMap[source] ?? "";
-      const parts = liveTextParts(previous, text);
+      if (text === (draftMap[source] ?? "")) return;
+      const parts = liveTextParts(text);
       const display = [parts.confirmed, parts.pending].filter(Boolean).join(" ");
-      if (display === previous) return;
       draftMap = { ...draftMap, [source]: display };
       stableDraft = { ...stableDraft, [source]: parts.confirmed };
     });
