@@ -722,6 +722,92 @@ pub async fn unload_engine() {
     *guard = None;
 }
 
+/// Rough resident-memory need (bytes) to load `model_id` and run one
+/// summary: weights plus KV cache / scratch headroom. `None` when the model
+/// is unknown (the load itself will report the real error).
+pub fn estimated_load_bytes(model_id: &str) -> Option<u64> {
+    const GB: u64 = 1_073_741_824;
+    match resolve_model_source(model_id).ok()? {
+        ModelSource::Gguf { filename } => {
+            let path = gravai_config::models_dir().join("llm").join(filename);
+            let len = std::fs::metadata(path).ok()?.len();
+            // Weights + ~30 % for KV cache, Metal buffers and prefix cache.
+            Some(len + len / 3)
+        }
+        ModelSource::HfIsq { .. } => {
+            let cached = !collect_uqff_shards(
+                &gravai_config::models_dir().join("llm").join("uqff"),
+                model_id,
+            )
+            .is_empty();
+            // Cached UQFF holds the quantized weights; a first run has to
+            // materialize the full-precision ones before quantizing.
+            Some(match (model_id, cached) {
+                ("gemma-4-e4b", true) => 7 * GB,
+                ("gemma-4-e4b", false) => 16 * GB,
+                (_, true) => 5 * GB,
+                (_, false) => 10 * GB,
+            })
+        }
+    }
+}
+
+/// Block until enough memory is free to load `model_id`, or `budget` elapses.
+///
+/// Returns immediately when that model is already resident or when the
+/// available memory cannot be measured. While waiting, publishes a `loading`
+/// status ("Waiting for free memory") so the UI explains the delay; on
+/// timeout the caller gets an `Err` and the summary stays ungenerated.
+pub async fn wait_for_memory(
+    model_id: &str,
+    budget: std::time::Duration,
+    poll: std::time::Duration,
+) -> Result<(), String> {
+    if engine_status().await.as_deref() == Some(model_id) {
+        return Ok(());
+    }
+    let Some(needed) = estimated_load_bytes(model_id) else {
+        return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let mut announced = false;
+    loop {
+        let Some(avail) = gravai_core::perf::available_memory_bytes() else {
+            return Ok(());
+        };
+        if avail >= needed {
+            return Ok(());
+        }
+        let need_gb = needed as f64 / 1_073_741_824.0;
+        let avail_gb = avail as f64 / 1_073_741_824.0;
+        if started.elapsed() >= budget {
+            let msg = format!(
+                "Not enough free memory for {model_id} (needs ~{need_gb:.1} GB, \
+                 {avail_gb:.1} GB available). Summary postponed — close some apps and retry."
+            );
+            emit_status_full("error", model_id, Some(msg.clone()), None, None, None);
+            return Err(msg);
+        }
+        if !announced {
+            info!(
+                "Postponing LLM load for {model_id}: need ~{need_gb:.1} GB, {avail_gb:.1} GB free"
+            );
+            announced = true;
+        }
+        emit_status_full(
+            "loading",
+            model_id,
+            Some(format!(
+                "Waiting for free memory (needs ~{need_gb:.1} GB, {avail_gb:.1} GB available)"
+            )),
+            None,
+            Some("Waiting for free memory".into()),
+            None,
+        );
+        tokio::time::sleep(poll).await;
+    }
+}
+
 /// Check if an engine is currently loaded.
 pub async fn engine_status() -> Option<String> {
     let guard = engine_lock().read().await;

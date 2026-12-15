@@ -21,6 +21,7 @@ pub enum LlmClient {
 - `chat(messages, max_tokens, temperature) -> Result<String>`: Local GGUF inference or HTTP POST
 - Two backends: `"local"` (mistral.rs in-process GGUF) or `"api"` (any OpenAI-compatible endpoint)
 - Config: `LlmConfig { provider, local_model, base_url, model, api_key, max_tokens }` in `gravai-config`
+- `local_engine::wait_for_memory(model_id, budget, poll)`: postpones a local model load until `perf::available_memory_bytes()` covers `estimated_load_bytes()`; `summarize_session` calls it before loading and calls `unload_engine()` after the summary to release the model's memory
 
 ### `chat.rs` — Ask Gravai (RAG)
 ```rust

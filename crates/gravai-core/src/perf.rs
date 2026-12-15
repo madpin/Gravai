@@ -85,6 +85,44 @@ pub fn total_system_memory() -> u64 {
     0
 }
 
+/// Memory that can be handed to a new allocation without swapping, in bytes:
+/// free + inactive + speculative + purgeable pages, via `host_statistics64`.
+/// Returns `None` when the kernel query fails (callers should then proceed
+/// rather than block on an unknown).
+#[cfg(target_os = "macos")]
+pub fn available_memory_bytes() -> Option<u64> {
+    unsafe {
+        let mut stats = std::mem::zeroed::<libc::vm_statistics64>();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        let rc = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            &mut stats as *mut _ as libc::host_info64_t,
+            &mut count,
+        );
+        if rc != 0 {
+            return None;
+        }
+        #[allow(deprecated)]
+        let page = libc::vm_page_size as u64;
+        let pages = stats.free_count as u64
+            + stats.inactive_count as u64
+            + stats.speculative_count as u64
+            + stats.purgeable_count as u64;
+        // `free_count` already includes speculative pages on macOS; subtract
+        // them once so they are not double-counted.
+        let pages = pages.saturating_sub(stats.speculative_count as u64);
+        Some(pages * page)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn available_memory_bytes() -> Option<u64> {
+    None
+}
+
 #[derive(Debug, Serialize)]
 pub struct PerfSnapshot {
     pub rss_mb: f64,
@@ -132,5 +170,17 @@ pub fn check_memory_budget(budget_mb: f64) {
             rss,
             budget_mb
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_memory_is_plausible() {
+        let avail = available_memory_bytes().expect("host_statistics64 should succeed");
+        assert!(avail > 0);
+        assert!(avail <= total_system_memory());
     }
 }

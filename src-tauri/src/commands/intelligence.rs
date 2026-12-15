@@ -14,6 +14,13 @@ use tracing::info;
 /// engine load doesn't pin a `summarize_session` call indefinitely.
 const ENGINE_LOAD_BUDGET_SECS: u64 = 660;
 
+/// How long a summary may be postponed waiting for enough free memory to
+/// load the local model (e.g. while a recording or another app holds it).
+const MEMORY_WAIT_BUDGET_SECS: u64 = 30 * 60;
+
+/// How often free memory is re-checked while a summary is postponed.
+const MEMORY_POLL_SECS: u64 = 15;
+
 /// Maximum wall-clock time we'll wait for the actual chat-completion call
 /// once the engine is ready. On Apple Silicon, a 22 K-char transcript
 /// summary completes in 30–120 s on the recommended models, so 8 minutes
@@ -100,6 +107,14 @@ pub async fn summarize_session(
     //     30 minutes later.
     if llm_config.provider == "local" {
         let model_id = llm_config.local_model.clone();
+        // Postpone (rather than thrash swap or get OOM-killed) when the
+        // model will not fit in free memory right now.
+        gravai_intelligence::local_engine::wait_for_memory(
+            &model_id,
+            std::time::Duration::from_secs(MEMORY_WAIT_BUDGET_SECS),
+            std::time::Duration::from_secs(MEMORY_POLL_SECS),
+        )
+        .await?;
         let load_result = tokio::time::timeout(
             std::time::Duration::from_secs(ENGINE_LOAD_BUDGET_SECS),
             gravai_intelligence::local_engine::get_or_load_engine(&model_id),
@@ -178,6 +193,13 @@ pub async fn summarize_session(
 
     cancel_flag.store(true, Ordering::Relaxed);
     heartbeat_handle.abort();
+
+    // The summary is done (or failed): release the model's memory now rather
+    // than keeping gigabytes resident until the app quits. The next call
+    // reloads it on demand.
+    if llm_config.provider == "local" {
+        gravai_intelligence::local_engine::unload_engine().await;
+    }
 
     let summary = match inference_result {
         Ok(Ok(summary)) => {
