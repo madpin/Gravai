@@ -41,6 +41,11 @@ export const bookmarkCount = writable(0);
 // unmounts/remounts but this store, like the others above, survives).
 export const finishedSessionId = writable<string | null>(null);
 
+// A stop that did not come from the Record page's own Stop button (auto-stop
+// countdown, global shortcut). StatusBar sets it; Record consumes it — now if
+// mounted, or on its next mount — and runs the same wrap-up as its own stop().
+export const externalStopResult = writable<{ id: string; duration_seconds: number } | null>(null);
+
 // Meeting banner dismiss state (persists across tab switches)
 export const dismissedMeetingApps = writable<Set<string>>(new Set());
 

@@ -6,7 +6,7 @@
   import {
     isRecording, isPaused, activityLogs, healthStatus, currentPage,
     currentSessionId, sessionStartTime, lastSessionId as lastSessionIdStore,
-    liveUtterances, liveSummary, llmStatus, addAlert, dismissAlert, alerts, sourceWarnings, navigate,
+    liveUtterances, liveSummary, llmStatus, addAlert, dismissAlert, alerts, sourceWarnings, navigate, externalStopResult,
   } from "../lib/store";
 
   let snap = $state<any>(null);
@@ -269,6 +269,8 @@
       isPaused.set(false);
       currentSessionId.set(null);
       sessionStartTime.set(null);
+      // Hand the wrap-up (finished view, final transcript, auto-summary) to Record.
+      externalStopResult.set({ id: result.id, duration_seconds: result.duration_seconds });
     } catch (_) {}
   }
 </script>

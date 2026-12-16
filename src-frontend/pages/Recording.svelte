@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
   import { invoke, listen, fmtTimer, fmtDuration, copyToClipboard } from "../lib/tauri";
   import { get } from "svelte/store";
-  import { sourceWarnings, isRecording, isPaused, currentSessionId, sessionStartTime, autoScrollEnabled, liveUtterances, lastSessionId as lastSessionIdStore, activityLogs, liveSummary, bookmarkCount, dismissedMeetingApps, addAlert, dismissAlertsByLevel, clearAlerts, navigate, finishedSessionId, pendingArchiveSessionId } from "../lib/store";
+  import { sourceWarnings, isRecording, isPaused, currentSessionId, sessionStartTime, autoScrollEnabled, liveUtterances, lastSessionId as lastSessionIdStore, activityLogs, liveSummary, bookmarkCount, dismissedMeetingApps, addAlert, dismissAlertsByLevel, clearAlerts, navigate, finishedSessionId, externalStopResult, pendingArchiveSessionId } from "../lib/store";
   import { liveTextParts } from "../lib/transcript";
   import { config, loadConfig, setValue } from "../lib/config";
   import RunBar from "../components/RunBar.svelte";
@@ -214,6 +214,20 @@
   async function stop() {
     try {
       const result: any = await invoke("stop_session");
+      afterStop(result);
+    } catch (e) { log(`Error: ${e}`); }
+  }
+
+  // Stops triggered elsewhere (auto-stop countdown, shortcut) get the same wrap-up.
+  $effect(() => {
+    const r = $externalStopResult;
+    if (!r) return;
+    externalStopResult.set(null);
+    untrack(() => afterStop(r));
+  });
+
+  async function afterStop(result: any) {
+    try {
       const sid = result.id;
       lastSessionIdStore.set(sid);
       // Show this session as a finished object instead of dropping back to
